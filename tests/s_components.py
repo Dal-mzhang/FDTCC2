@@ -1,6 +1,8 @@
 """Exercise component selection with MiniSEED or SAC versions of the demo."""
 import argparse
 from itertools import combinations, product
+import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -33,7 +35,7 @@ def write_inputs(case,mode,available,fmt,duplicate=None,zero=None):
                 stream+=tr
         if stream:stream.write(str(path),format='MSEED',encoding='FLOAT32')
 
-def run(case,mode,band,snr=-1,threads=2,cc=.01):
+def run(case,mode,band,snr=-1,threads=2,cc=.01,expected_s=None):
     args=[sys.executable,str(EXE),f'-F{mode}',f'-B{band}','-C1/1/1',
         '-W0.2/1.0/0.3/0.5/1.5/0.5',f'-D0.01/{cc}/{snr}/2',
         '-G3/20/0.02/2','station.dat','ttdb.txt','waveforms','event.sel','dt.ct','hypoDD.pha']
@@ -47,8 +49,18 @@ def run(case,mode,band,snr=-1,threads=2,cc=.01):
         assert proc.returncode!=0 and 'No matching MiniSEED or SAC' in proc.stderr
         return {}
     assert proc.returncode==0,proc.stderr
-    return {f[3]:tuple(map(float,f[1:3])) for row in (case/'dt.cc').read_text().splitlines()
-            if (f:=row.split())[0]=='B917'}
+    measured = {f[3]:tuple(map(float,f[1:3])) for row in (case/'dt.cc').read_text().splitlines()
+                if (f:=row.split())[0]=='B917'}
+    report = json.loads((case/'dt.cc.json').read_text())
+    assert len(report['measurements']) == len(measured)
+    for item in report['measurements']:
+        assert item['phase'] in measured and item['station'] == 'B917'
+        assert (item['event1'], item['event2']) == (1, 7)
+        assert item['components'] == ('Z' if item['phase'] == 'P' else expected_s or 'EN')
+        assert all(math.isfinite(item[key]) and item[key] > snr for key in ['snr1', 'snr2'])
+    for phase in ('P', 'S'):
+        assert sum(report['rejections'][phase].values()) == int(phase not in measured)
+    return measured
 
 def test(case, fmt='mseed'):
     for name in ['dt.ct','hypoDD.pha','station.dat']:
@@ -72,7 +84,7 @@ def test(case, fmt='mseed'):
             selected=next((key for key in ['EN','E','N','Z'] if set(key)<=shared),None)
             expected={'S':controls[selected]} if selected else {}
             if 'Z' in shared:expected['P']=expected_p
-            actual=run(case,mode,band)
+            actual=run(case,mode,band,expected_s=selected)
             assert actual==expected,(mode,band,left,right,actual,expected)
             checks+=1
     for channels,bad in [('ENZ','E'),('ENZ','N'),('EZ','E'),('NZ','N'),('Z','Z')]:
@@ -80,10 +92,14 @@ def test(case, fmt='mseed'):
             write_inputs(case,1,(channels,channels),fmt,zero=(folder,bad))
             actual=run(case,1,'-1/-1')
             assert 'S' not in actual and ('P' in actual)==(bad!='Z'),(channels,folder,bad,actual)
+            report = json.loads((case/'dt.cc.json').read_text())
+            assert report['rejections']['S']['undefined_snr'] == 1
             checks+=1
     for channels in ['ENZ','E','N','Z']:
         write_inputs(case,1,(channels,channels),fmt)
         assert run(case,1,'-1/-1',snr=1e20)=={}
+        report = json.loads((case/'dt.cc.json').read_text())
+        assert report['rejections']['S']['below_snr'] == 1
         checks+=1
     label = 'SAC' if fmt == 'sac' else 'MiniSEED'
     print(f'Passed {checks} {label} component-selection cases.',flush=True)

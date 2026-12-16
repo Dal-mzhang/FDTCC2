@@ -1,18 +1,60 @@
-FDTCC2 SAC and MiniSEED 2 checks, 2026-12-15
+FDTCC2 low-memory SAC and MiniSEED 2 checks, 2026-12-15
 
 Tested on macOS 14.3 arm64 with Python 3.12.11. A clean installation from
 requirements.txt selected ObsPy 1.4.2, NumPy 1.26.4 and setuptools 80.10.2.
 
-PASS  95/95   python3 tests/test_release.py
+PASS 106/106  python3 tests/test_release.py
 PASS 158/158  python3 tests/s_components.py
 PASS 158/158  python3 tests/s_components.py --format sac
+
+All 422 checks passed on the optimized build and again with the C kernel
+built with AddressSanitizer and UndefinedBehaviorSanitizer. Leak detection
+was disabled. Linux remains untested for this revision.
 
 Daily and event-cut SAC, MiniSEED and mixed inputs reproduced Demo/dt.cc
 byte for byte. The original extensionless FDTCC SAC demo also reproduced
 the reference in both modes. The release suite checks SAC byte order,
-relative origin markers, UTC timing in shared directories, gaps and split
-files, conflicting formats, sample intervals and preservation of outputs
-when input validation fails.
+relative origin markers, missing clocks, shared file and directory links,
+gaps, overlaps, split records, conflicting formats, sample intervals, cache
+eviction, forced batches, report contents and restoration of previous
+outputs after a failed rename. The worker directory contained only links
+to controls and the two final outputs. No disk index or waveform copies
+were created during processing.
+
+Additional local comparisons against dual-format commit 434e513
+
+PASS  18 synthetic events with 153 shuffled pairs, varied observed picks
+      and theoretical fallbacks. Both layouts, all three format choices
+      (SAC, MiniSEED, mixed) and filtering enabled or disabled gave the
+      same dt.cc bytes as the prior version for each setting. Moving from
+      1 thread / 128 MiB to 4 threads / 4 MiB (14 batches) preserved both
+      accepted measurements and rejection counts.
+
+Full-day memory benchmark
+
+Synthetic 24-hour files contained the three demo stations' nine traces
+at 100 Hz with zeros outside the recorded intervals. MiniSEED used FLOAT32
+and 4096-byte records. The same one pair ran with four threads. Values
+are medians of three runs per build and format. RSS is the worker peak,
+excluding the separate launcher. Wall time includes process startup.
+
+Input        Worker RSS (MiB)       Reduction    Wall time (s)
+             434e513   revised                   434e513   revised
+SAC           421.30     47.91         88.6%        0.405     0.234
+MiniSEED 2    413.72     50.62         87.8%        0.585     0.615
+
+The revised launcher used 13.5 MiB for both formats. Each run reproduced
+the five reference measurements. The MiniSEED reader indexed 77,148
+records and decoded 23. The initial scan adds overhead for small jobs.
+
+PASS  A separate stress test reused the two demo events and their picks
+      across 1,200 synthetic IDs, 30,000 pairs and the same daily files.
+      SAC with a 128 MiB target took 4 batches. MiniSEED with 32 MiB took
+      20. Both gave the expected byte-identical 150,000 measurements in
+      dt.cc. The detailed SAC report used 16,944,918 bytes. The compact
+      MiniSEED report used 1,718 bytes. These synthetic runs measure memory
+      and output consistency. Real catalog performance depends on station
+      coverage, pair ordering, window lengths and compression.
 
 The following results are historical and apply to the earlier revision.
 

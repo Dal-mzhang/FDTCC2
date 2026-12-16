@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,9 +34,37 @@ def format_parity(mode, fmt):
         assert set(report['waveform_files']) == {str(p.resolve()) for p in paths}
         assert report['phase_measurements'] == 5
         assert all(p.read_bytes() == data for p, data in original.items())
+        check_report(case, report)
 
 
-def shared_sac_directory():
+def check_report(case, report):
+    expected = []
+    for line in (case/'dt.cc').read_text().splitlines():
+        fields = line.split()
+        if fields[0] == '#':
+            first, second = map(int, fields[1:3])
+        else:
+            expected.append((first, second, fields[0], fields[3]))
+    rows = report['measurements']
+    assert [(r['event1'], r['event2'], r['station'], r['phase']) for r in rows] == expected
+    assert len(rows) == report['phase_measurements']
+    assert all(r['components'] == ('Z' if r['phase'] == 'P' else 'EN') for r in rows)
+    assert all(r['snr1'] > 1 and r['snr2'] > 1 for r in rows)
+    assert sum(report['window_rejections'].values()) == report['unavailable_windows']
+    pairs = sum(line.startswith('#') for line in (case/'dt.ct').read_text().splitlines())
+    stations = len((case/'station.dat').read_text().splitlines())
+    for phase in ('P', 'S'):
+        accepted = sum(r['phase'] == phase for r in rows)
+        assert accepted + sum(report['rejections'][phase].values()) == pairs * stations
+    memory = report['memory']
+    assert memory['estimated_worker_peak_bytes'] >= memory['indexed_worker_peak_bytes'] > 0
+    assert memory['peak_worker_rss_bytes'] > 0
+    assert memory['record_cache_peak_bytes'] <= memory['record_cache_limit_bytes']
+    if report['miniseed_records_indexed']:
+        assert 0 < report['miniseed_records_decoded'] < report['miniseed_records_indexed']
+
+
+def shared_sac_directory(file_links=False):
     with s.fixture(0, 'sac') as case:
         daily = case/'waves/20190704'
         for path in daily.iterdir():
@@ -43,10 +72,130 @@ def shared_sac_directory():
             tr.stats.sac.o = 0.
             tr.write(str(path), format='SAC')
         for event in ('1', '7'):
-            (case/'waves'/event).symlink_to(daily, target_is_directory=True)
+            dest = case/'waves'/event
+            if file_links:
+                dest.mkdir()
+                for path in daily.iterdir():
+                    (dest/path.name).symlink_to(path)
+            else:
+                dest.symlink_to(daily, target_is_directory=True)
         assert s.success(case, mode=1) == (ROOT/'Demo/dt.cc').read_bytes()
         report = json.loads((case/'dt.cc.json').read_text())
         assert report['sac_files_read'] == 9
+        assert report['sac_timing'] == {'utc': 9}
+
+
+def relative_sac(mode):
+    from obspy.io.sac import SACTrace
+    from obspy import UTCDateTime
+    with s.fixture(mode, 'sac') as case:
+        for path in (case/'waves').glob('*/*'):
+            sac = SACTrace.read(str(path))
+            base = {'1': '2019-07-04T17:02:55.42', '7': '2019-07-04T17:09:20.20',
+                    '20190704': '2019-07-04T00:00:00'}[path.parent.name]
+            # Keep a nonzero O and remove all six absolute NZ fields.
+            sac.o = UTCDateTime(base) - sac.reftime
+            order = sac.byteorder
+            sac.write(str(path), byteorder=order)
+            with path.open('r+b') as stream:
+                stream.seek(280)
+                stream.write(struct.pack(('<' if order == 'little' else '>') + '6i', *([-12345]*6)))
+        assert s.success(case, mode=mode) == (ROOT/'Demo/dt.cc').read_bytes()
+        report = json.loads((case/'dt.cc.json').read_text())
+        assert report['sac_timing'] == ({'event_relative': 18} if mode else {'midnight_relative': 9})
+
+
+def batched_pairs(fmt):
+    with s.fixture(0, fmt) as case:
+        catalog = (case/'event.sel').read_text().splitlines()
+        phases = (case/'hypoDD.pha').read_text().splitlines()
+        events, picks, pairs = [], [], []
+        for offset in (0, 10, 20):
+            for row in catalog:
+                body, eid = row.rsplit(None, 1)
+                events.append(f'{body} {int(eid) + offset}')
+            for row in phases:
+                if row.startswith('#'):
+                    body, eid = row.rsplit(None, 1)
+                    row = f'{body} {int(eid) + offset}'
+                picks.append(row)
+            pairs.append(f'# {offset+1} {offset+7}')
+        for filename, rows in [('event.sel', events), ('hypoDD.pha', picks), ('dt.ct', pairs)]:
+            (case/filename).write_text('\n'.join(rows) + '\n')
+        runs = []
+        for budget, threads in [('1', '4'), ('128', '1')]:
+            env = {**os.environ, 'FDTCC_WINDOW_MIB': budget, 'OMP_NUM_THREADS': threads}
+            proc = subprocess.run(s.command(case, mode=0), cwd=case, env=env, capture_output=True, timeout=30)
+            assert proc.returncode == 0, proc.stderr
+            report = json.loads((case/'dt.cc.json').read_text())
+            check_report(case, report)
+            assert report['phase_measurements'] == 15
+            assert report['batches'] == (3 if budget == '1' else 1)
+            if fmt == 'mseed':
+                assert report['record_cache_hits'] > 0
+            runs.append(((case/'dt.cc').read_bytes(), report['measurements'], report['rejections']))
+        assert runs[0] == runs[1]
+
+
+def bounded_cache():
+    sys.path.insert(0, str(ROOT/'python'))
+    try:
+        from waveforms import RecordCache, mseed_runs
+    finally:
+        sys.path.pop(0)
+    path = ROOT/'Demo/waveforms/20190704/PB.B917.mseed'
+    run = mseed_runs(path, {'PB.B917.EHZ'}, .01)[('PB','B917','','EHZ')][0]
+    expected = read(str(path)).select(channel='EHZ')[0].data
+    cache = RecordCache(limit=1024)
+    for start in (17, 11000, 17):
+        np.testing.assert_array_equal(run.samples(start, 800, cache), expected[start:start+800])
+    assert 0 < cache.peak <= 1024
+    assert cache.decodes > len(cache.records)
+
+
+def compact_report(fmt):
+    with s.fixture(0, fmt) as case:
+        before = set(case.rglob('*'))
+        baseline = s.success(case, mode=0)
+        full = json.loads((case/'dt.cc.json').read_text())
+        env = {**os.environ, 'FDTCC_MEASUREMENTS': '0'}
+        proc = subprocess.run(s.command(case, mode=0), cwd=case, env=env, capture_output=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        compact = json.loads((case/'dt.cc.json').read_text())
+        assert (case/'dt.cc').read_bytes() == baseline == (ROOT/'Demo/dt.cc').read_bytes()
+        assert 'measurements' not in compact and len(full['measurements']) == compact['phase_measurements']
+        assert full['rejections'] == compact['rejections']
+        assert set(case.rglob('*')) - before == {case/'dt.cc', case/'dt.cc.json'}
+        for key, value in [('FDTCC_WINDOW_MIB', '0'), ('FDTCC_MEASUREMENTS', 'yes')]:
+            proc = subprocess.run(s.command(case, mode=0), cwd=case, env={**os.environ, key: value},
+                                  capture_output=True, timeout=30)
+            assert proc.returncode != 0 and key.encode() in proc.stderr
+            assert json.loads((case/'dt.cc.json').read_text()) == compact
+            assert (case/'dt.cc').read_bytes() == baseline
+
+
+def publication_rollback():
+    sys.path.insert(0, str(ROOT/'python'))
+    try:
+        from fdtcc import publish
+    finally:
+        sys.path.pop(0)
+    with tempfile.TemporaryDirectory() as root:
+        destination = Path(root)
+        stage = destination/'stage'
+        stage.mkdir()
+        for name in ('dt.cc', 'dt.cc.json'):
+            (destination/name).write_text('previous ' + name)
+        # Simulate failure of the second rename, after replacing the report.
+        (stage/'dt.cc.json').write_text('new report')
+        try:
+            publish(stage, destination)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError('Missing dt.cc must fail publication')
+        for name in ('dt.cc', 'dt.cc.json'):
+            assert (destination/name).read_text() == 'previous ' + name
 
 
 def sac_rejection(kind):
@@ -93,6 +242,9 @@ def split_and_gap(cut,gap,retained,fmt='mseed'):
             (others+section(0,cut)).write(str(path),format='MSEED',reclen=512)
             section(cut+gap,len(tr)).write(str(path.with_name('part2.ms')),format='MSEED',reclen=512)
         result=s.success(case)
+        if not retained:
+            report = json.loads((case/'dt.cc.json').read_text())
+            assert report['window_rejections']['gap'] == 1
         filtered=b''.join(row for row in baseline.splitlines(keepends=True)
             if not (row.split()[0]==b'B918' and row.split()[-1]==b'P'))
         assert result==(baseline if retained else filtered),(cut,gap,result,baseline)
@@ -165,6 +317,14 @@ def no_waveform_staging():
         assert report['input_format']=='MiniSEED 2' and report['sac_files_read']==report['sac_files_written']==0
         assert len(report['waveform_files'])==2
         assert all(p.suffix.lower() not in ['.sac'] for p in case.rglob('*'))
+        assert not list(case.glob('.fdtcc-*'))
+        # Inspect an actual worker directory before the launcher removes it.
+        stage = case/'stage'
+        stage.mkdir()
+        cmd = [sys.executable, str(ROOT/'python/fdtcc.py'), '--worker', str(stage), *s.command(case)[2:]]
+        proc = subprocess.run(cmd, cwd=case, capture_output=True, text=True, timeout=20)
+        assert proc.returncode == 0, proc.stderr
+        assert {p.name for p in stage.iterdir() if not p.is_symlink()} == {'dt.cc', 'dt.cc.json'}
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -187,6 +347,14 @@ def main():
     for kind in ('duplicate_format', 'wrong_interval', 'nonfinite', 'truncated'):
         check(f'sac_{kind}', lambda k=kind: sac_rejection(k))
     check('sac_shared_directory_utc', shared_sac_directory)
+    check('sac_shared_file_utc', lambda: shared_sac_directory(True))
+    check('legacy_daily_sac', lambda: relative_sac(0))
+    check('legacy_event_sac', lambda: relative_sac(1))
+    check('bounded_record_cache', bounded_cache)
+    check('publication_rollback', publication_rollback)
+    for fmt in ('sac', 'mseed', 'mixed'):
+        check(f'batches_{fmt}', lambda f=fmt: batched_pairs(f))
+        check(f'compact_report_{fmt}', lambda f=fmt: compact_report(f))
     check('demo_invalid_arguments_and_dry_run',s.demo_invalid)
     check('catalog_phase_order_and_thread_invariance',s.order_invariance)
     check('identical_partial_overlap',s.overlap_identical)

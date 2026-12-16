@@ -7,6 +7,9 @@ Developed by **Miao Zhang, with assistance from Codex**. The original FDTCC impl
 ### Changed
 
 - Detect binary SAC and MiniSEED 2 automatically, including mixed folders with one format per channel. ObsPy passes waveform windows to the C kernel in memory.
+- Read SAC windows by byte offset and MiniSEED records through a RAM index and bounded cache. Process consecutive event pairs in batches controlled by `FDTCC_WINDOW_MIB`. Remove intermediate arrival files and stream the two final outputs.
+- Handle legacy daily SAC files with missing UTC fields and use consistent timing for recordings shared via individual file links or directory links.
+- Report estimated and measured worker memory, record reads, rejected windows and rejection reasons for P and S. Include components and event SNRs in `dt.cc.json` by default. Set `FDTCC_MEASUREMENTS=0` for a compact summary. Preserve the standard `dt.cc` layout.
 - Use SAC origin markers for event cuts and UTC timestamps for continuous recordings. Accept legacy `NET.STA.CHA` filenames when SAC identifiers are incomplete.
 - Replace the Bash demo with `Demo/runFDTCC.py`. Daily and event examples share three physical multichannel MiniSEED files.
 - Use double-precision daily pick times and window bounds to correct late-day rounding at higher sample rates.
@@ -25,7 +28,7 @@ The [detailed comparison in the README](README.md#detailed-changes-from-the-orig
 
 ### Validation
 
-- The release suite covers SAC, MiniSEED and mixed runs on macOS arm64. The component suite runs against either format.
+- All 106 release checks and 158 component cases per format passed on macOS arm64 with both the optimized build and the C kernel built with AddressSanitizer and UndefinedBehaviorSanitizer. See [release checks](RELEASE_CHECKS.txt) for memory measurements and stress tests.
 - Earlier validation of the MiniSEED revision included 540 synthetic native C-kernel cases under AddressSanitizer and UndefinedBehaviorSanitizer with leak detection disabled.
 - Both demo modes reproduce the bundled reference `dt.cc` byte for byte.
 - A previous full-day smoke test read 24 unmodified FDSN MiniSEED files.

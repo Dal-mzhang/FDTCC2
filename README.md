@@ -16,7 +16,7 @@ The comparison below uses the original GitHub version at [commit 86b4992](https:
 |---|---|
 | SNR | The original code divides signal power by noise power without checking for a zero denominator. The revised kernel skips the affected phase measurement if either event has zero noise power, nonfinite signal or noise power, or an empty SNR window on a selected component. Individual zero-valued samples are allowed when the noise window still has positive total power. |
 | SNR threshold for S | Each event must exceed the configured threshold. With E+N, the code uses the mean of the two component SNRs for each event. With one component, it uses that component's SNR. A failure on a selected component rejects that S measurement, including when Z is also present; Z is not substituted to bypass a failed SNR check. |
-| Correlation | P and S use double-precision waveform products, reject zero-energy normalization windows, and search both endpoints of the permitted lag interval. These changes affect very small or large amplitudes and shifts at the positive search limit. The original point-count expression could omit that positive endpoint; the revision uses `Npoint = 2 * ref_shift`. |
+| Correlation | P and S use double-precision waveform products, reject zero-energy normalization windows and search both endpoints of the permitted lag interval. The original point count could omit the positive endpoint. |
 | Catalogs and picks | Event pairs and phase picks are matched by catalog ID. Sparse IDs are supported, duplicate catalog IDs and unknown IDs in pair headers produce errors, and pick storage grows with the number of observed phases. |
 | Travel times | The code checks the table dimensions and spacing against the supplied grid parameters, indexes the actual grid, and reports out-of-range lookups. It also handles REAL tables whose first distance node is one grid step from zero. |
 | Waveform input and filtering | SAC and MiniSEED share sample interval and coverage checks. A gap or missing edge sample in the padded window makes the affected component unavailable. The taper handles short traces for which its rounded taper length is zero. |
@@ -54,7 +54,23 @@ python3 bin/FDTCC -F1 -B2/8 -C1/1/1 -W0.2/1.0/0.3/0.5/1.5/0.5 \
   Demo/waveforms Demo/event.sel Demo/dt.ct Demo/hypoDD.pha
 ```
 
-This writes `dt.cc` and `dt.cc.json` in the working directory. `dt.cc.json` records the input format, files, settings, accepted measurements and unavailable windows. Existing output is replaced only after successful processing and output checks. Temporary directories hold text controls and calculation outputs, and are removed when the run finishes; waveform samples stay in RAM.
+This writes the standard `dt.cc` and a diagnostic report, `dt.cc.json`, in the working directory. FDTCC2 prepares these two outputs in a temporary directory beside the destination, links the text inputs there and replaces previous results after successful processing and output checks. It creates **no waveform copies, converted files, disk cache or on-disk index**.
+
+## Memory and output size
+
+FDTCC2 checks SAC samples in small blocks and seeks directly to the required windows. For MiniSEED 2 it scans the records once to build an index in RAM, then decodes records as needed for analysis and overlap checks. The decoded record cache holds at most 8 MiB of samples or 2,048 records, whichever limit is reached first.
+
+Event pairs are processed in input order. The default target for padded arrival windows is **128 MiB**. To use smaller batches and keep the JSON report compact, run
+
+```sh
+FDTCC_WINDOW_MIB=32 FDTCC_MEASUREMENTS=0 python3 Demo/runFDTCC.py --mode 0 --threads 4
+```
+
+- `FDTCC_WINDOW_MIB` accepts an integer from 1 to 65536. At least one event pair is processed at a time. The worker also needs RAM for Python, ObsPy, the catalog, picks, record index, cache and thread buffers. Smaller batches can require more reads. The console and `memory` in the report give the estimated and observed peak worker RAM. The launcher is separate.
+- By default, `measurements` in `dt.cc.json` lists the selected components and both events' linear power SNRs for each accepted row in `dt.cc` order. This makes the JSON grow with the number of measurements. Set `FDTCC_MEASUREMENTS=0` to omit this list while retaining totals, rejection counts, memory and input information. Both settings produce the same `dt.cc`.
+- `rejections` counts rejected station and phase measurements by reason. `window_rejections` counts missing channels, gaps and requests outside recorded coverage. These are different counts because a pair can use several windows and a batch can reread an event.
+
+See [release checks](RELEASE_CHECKS.txt) for memory measurements and their test conditions.
 
 ## Input organization
 
@@ -67,7 +83,7 @@ Use the same command for both formats. The `-F` flag selects the directory layou
 
 - **MiniSEED 2** uses absolute UTC timestamps and the network, station, location and channel in each record. A file can contain multiple channels.
 - **Binary SAC** accepts evenly sampled time series in either byte order. FDTCC2 reads `KNETWK`, `KSTNM`, `KHOLE` and `KCMPNM`. To supply missing network, station or channel codes, use `NET.STA.CHA` or `NET.STA.CHA.sac`. Supplied codes must agree with existing fields.
-- For an event-cut SAC file with an origin marker, the first sample is `B - O` seconds from the event origin. Daily files, files in a directory shared by multiple events, and cuts without `O` use the SAC reference clock plus `B`. Give these files valid UTC headers. When comparing formats, make sure the SAC origin and UTC catalog time describe the same event.
+- A single-event SAC cut with an origin marker starts `B - O` seconds from the catalog origin. Daily recordings, cuts without `O` and recordings shared by multiple events use the SAC reference clock plus `B`. Links to individual files and links to entire directories follow the same rule. For legacy daily or shared SAC with all six UTC fields absent, supply finite `B` and `O` representing a start `B - O` seconds after midnight. A partial clock cannot supply UTC timing. See `sac_timing` in the report to confirm which rule was used.
 - Use one format and one location code per network, station and channel within each folder. For example, you can combine SAC verticals with MiniSEED horizontals. If both formats supply the same channel in one folder, FDTCC2 reports a conflict. The output file `dt.cc.json` records the detected format and SAC file count.
 
 `event.sel` uses the hypoDD date/time format `YYYYMMDD HHMMSScc` (centiseconds), followed by latitude, longitude, depth, magnitude, horizontal error, vertical error, RMS and event ID.
@@ -90,6 +106,6 @@ python3 tests/s_components.py
 python3 tests/s_components.py --format sac
 ```
 
-The release suite compares SAC, MiniSEED and mixed runs in both modes against the bundled reference output. It checks both SAC byte orders, known P/S lags, midnight timing at 50–1000 Hz, STEIM1/2, INT32 and FLOAT32/64 encodings, polarity, component availability, gaps and overlaps, invalid inputs, output preservation and parallel runs. The component suite checks the same 158 combinations and quality-control cases for each format.
+The release suite compares SAC, MiniSEED and mixed runs in both modes against the bundled reference output. It checks both SAC byte orders, legacy timing, links, known P/S lags, midnight timing at 50–1000 Hz, STEIM1/2, INT32 and FLOAT32/64 encodings, polarity, gaps and overlaps, cache eviction, forced batches, report settings, invalid inputs, output preservation and parallel runs. The component suite checks the same 158 combinations and quality-control cases for each format.
 
 The dual-format validation environment is macOS arm64, Python 3.12.11, ObsPy 1.4.2 and NumPy 1.26.4. Linux build rules are provided, but this revision still needs a Linux build/test run before Linux release qualification. Windows builds and MiniSEED 3 are not supported by this package.

@@ -14,7 +14,7 @@ The comparison below uses the original GitHub version at [commit 86b4992](https:
 |---|---|
 | SNR | The original code divides signal power by noise power without checking for a zero denominator. The revised kernel skips the affected phase measurement if either event has zero noise power, nonfinite signal or noise power, or an empty SNR window on a selected component. Individual zero-valued samples are allowed when the noise window still has positive total power. |
 | SNR threshold for S | Each event must exceed the configured threshold. With E+N, the code uses the mean of the two component SNRs for each event. With one component, it uses that component's SNR. A failure on a selected component rejects that S measurement, including when Z is also present; Z is not substituted to bypass a failed SNR check. |
-| Correlation | P and S use double-precision waveform products, reject zero-energy normalization windows, and search both endpoints of the permitted lag interval. These changes affect very small or large amplitudes and shifts at the positive search limit. The original point-count expression could omit that positive endpoint; the revision uses `Npoint = 2 * ref_shift`. |
+| Correlation | P and S use double-precision waveform products, reject zero-energy normalization windows and search both endpoints of the permitted lag interval. The original point count could omit the positive endpoint. |
 | Catalogs and picks | Event pairs and phase picks are matched by catalog ID. Sparse IDs are supported, duplicate catalog IDs and unknown IDs in pair headers produce errors, and pick storage grows with the number of observed phases. |
 | Travel times | The code checks the table dimensions and spacing against the supplied grid parameters, indexes the actual grid, and reports out-of-range lookups. It also handles REAL tables whose first distance node is one grid step from zero. |
 | Waveform input and filtering | SAC and MiniSEED share sample interval and coverage checks. A gap or missing edge sample in the padded window makes the affected component unavailable. The taper handles short traces for which its rounded taper length is zero. |
@@ -56,11 +56,23 @@ With filtering enabled, each padded window is demeaned, detrended and tapered. A
 
 ## Timing and data integrity
 
-MiniSEED uses the record UTC timestamps. In a single-event folder, a SAC trace with an origin marker starts at the catalog origin plus `B - O`. For daily recordings, directories shared by multiple events, or traces without an origin marker, the start is the SAC reference time plus `B`. This lets legacy event cuts retain their origin-relative timing while shared recordings use a common UTC clock.
+MiniSEED uses the record UTC timestamps. A SAC cut unique to one event and carrying an origin marker starts at the catalog origin plus `B - O` (`event_relative`). The reader groups files by device and inode, so linking one file into multiple event folders works the same way as linking a directory.
+
+Daily and shared SAC recordings and cuts without an origin marker use the SAC reference time plus `B` (`utc`). If all six SAC NZ fields are undefined and `B` and `O` are available, the legacy daily or shared start is midnight of the reference date plus `B - O` (`midnight_relative`). Incomplete clocks are rejected when UTC timing is required. Use absolute UTC for files covering multiple dates. The report counts physical SAC files under each timing rule.
 
 Absolute daily pick times and window bounds use double precision. When the requested interval rounds to the exact SAC `DELTA` value in float32, the reader uses the requested interval at full precision to avoid accumulating roundoff. FDTCC uses the recorded samples directly, without resampling, response removal or rotation.
 
-Source segments must share one sample grid and sample rate for each channel. Identical overlaps are accepted; conflicting overlaps are errors. Gaps remain gaps, and every padded window requires complete coverage. Waveform values are represented as float32 for the existing C/DSP correlation calculations; nonfinite or overflowing values are rejected. Files are decoded once for each physical input folder within a run and retained in memory.
+Source segments must share one sample grid and sample rate for each channel. Identical overlaps are accepted and conflicting overlaps are errors. Gaps remain gaps, and every padded window requires complete coverage. Waveform values are represented as float32 for the C/DSP calculations. The reader validates SAC samples in blocks and checks floating-point MiniSEED record payloads for nonfinite values or overflow during indexing. It decodes compressed samples on demand, so a successful run does not certify unused compressed records.
+
+## Memory and diagnostics
+
+The SAC reader seeks to the first requested sample after the binary header. The MiniSEED 2 index stores a byte offset and cumulative sample count per selected record (16 bytes of array payload), plus metadata for each continuous run. The reader locates the first record by binary search and caches up to 8 MiB or 2,048 decoded records in RAM. Cache eviction can cause a record to be decoded again. No second waveform representation or index is written to disk.
+
+The kernel groups consecutive pairs into batches, retaining the padded P and S windows of active events. It loads S on Z only where a pair has no shared horizontal. Each thread holds correlation results for one pair at a time. Results are written in input order before the batch is released. `FDTCC_WINDOW_MIB` targets the arrival storage, allowing at least one complete pair. The estimate combines peak worker RSS through indexing with planned kernel allocations and the record cache allowance. Actual RSS depends on the allocator, libraries, thread count and waveform coverage. See `memory.peak_worker_rss_bytes` for the measured worker peak and `batches` for the number of batches.
+
+The standard `dt.cc` format is unchanged. Unless `FDTCC_MEASUREMENTS=0`, the JSON `measurements` array follows the same order, excluding pair headers. Each entry includes the two event IDs, station, phase, components (`Z`, `E`, `N` or `EN`) and `snr1` and `snr2` in event order. Each SNR is a linear ratio of mean signal power to mean noise power. For `EN` it is the arithmetic mean of the two component ratios for that event.
+
+Each station and phase of a pair is either accepted or counted once under `rejections.P` or `rejections.S`. The first failing check determines the reason, in order of shared coverage, defined SNR, SNR threshold, phase order, correlation energy, differential-time limit and correlation threshold. `window_rejections` counts individual window requests and can vary with the batch size even when the scientific results are identical.
 
 ## Reproducible comparisons
 
