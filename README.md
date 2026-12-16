@@ -1,15 +1,16 @@
-# FDTCC2: updated version
-FDTCC computes waveform cross-correlation differential times for earthquake relocation. This edition reads **MiniSEED 2 only** through ObsPy and passes analysis windows to the C correlation kernel in memory. It creates no SAC waveforms or intermediate waveform copies. Daily and event-cut recordings use the same command-line interface.
+# FDTCC2
+
+FDTCC computes waveform cross-correlation differential times for earthquake relocation. It detects **binary SAC and MiniSEED 2** automatically. You can use either format or mix them in one run. ObsPy passes analysis windows to the C correlation kernel in memory.
 
 ## Versions and authorship
 
 The original FDTCC implementation was developed by **Min Liu and Miao Zhang**. It processes SAC waveforms and is available in the [original repository](https://github.com/MinLiu19/FDTCC). The pre-update version of this repository is preserved at [commit 86b4992](https://github.com/Dal-mzhang/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a).
 
-This **MiniSEED-only revision was developed by Miao Zhang, with assistance from Codex** in implementation, testing and documentation. It adds direct in-memory MiniSEED input and a Python demo, while retaining the original FDTCC method and research citations. The original license and copyright notice are preserved.
+This **FDTCC2 revision was developed by Miao Zhang, with assistance from Codex** in implementation, testing and documentation. It adds direct in-memory waveform input and a Python demo, while retaining the original FDTCC method and research citations. The original license and copyright notice are preserved.
 
 ## Detailed changes from the original version
 
-The comparison below uses the original GitHub version at [commit 86b4992](https://github.com/Dal-mzhang/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a). The waveform-input row describes the current MiniSEED-only revision; the original SAC reader is no longer included.
+The comparison below uses the original GitHub version at [commit 86b4992](https://github.com/Dal-mzhang/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a).
 
 | Area | Change and effect |
 |---|---|
@@ -18,9 +19,9 @@ The comparison below uses the original GitHub version at [commit 86b4992](https:
 | Correlation | P and S use double-precision waveform products, reject zero-energy normalization windows, and search both endpoints of the permitted lag interval. These changes affect very small or large amplitudes and shifts at the positive search limit. The original point-count expression could omit that positive endpoint; the revision uses `Npoint = 2 * ref_shift`. |
 | Catalogs and picks | Event pairs and phase picks are matched by catalog ID. Sparse IDs are supported, duplicate catalog IDs and unknown IDs in pair headers produce errors, and pick storage grows with the number of observed phases. |
 | Travel times | The code checks the table dimensions and spacing against the supplied grid parameters, indexes the actual grid, and reports out-of-range lookups. It also handles REAL tables whose first distance node is one grid step from zero. |
-| MiniSEED input and filtering | Waveform reads check sample intervals and require complete analysis-window coverage, including filter padding. Gaps and missing edge samples make the affected component unavailable. No SAC waveforms or intermediate waveform copies are created. The taper handles short traces for which its rounded taper length is zero. |
-| Daily timing | Absolute daily pick times and window bounds use double precision. Sample offsets are computed relative to MiniSEED UTC timestamps, correcting observed late-day sample-alignment errors at higher sampling rates. |
-| Command line and build | The revision checks input records, option arguments and dimensions. The Makefile supports configurable compiler, SAC DSP and OpenMP settings, including Apple Clang with Homebrew libomp, and creates the library output directory during the build. SAC libraries are retained for filtering mathematics, not waveform file I/O. |
+| Waveform input and filtering | SAC and MiniSEED share sample interval and coverage checks. A gap or missing edge sample in the padded window makes the affected component unavailable. The taper handles short traces for which its rounded taper length is zero. |
+| Daily timing | Absolute daily pick times and window bounds use double precision. Sample offsets are computed relative to the UTC start of each trace. |
+| Command line and build | The revision checks input records, option arguments and dimensions. The Makefile supports configurable compiler, SAC DSP and OpenMP settings, including Apple Clang with Homebrew libomp, and creates the library output directory during the build. |
 
 ### Separate filters for SNR and cross-correlation
 
@@ -30,7 +31,7 @@ For event pair 1–7, the demo's 2–8 Hz settings now retain **B918 P at a diff
 
 ## Build and run
 
-Use Python with ObsPy and NumPy, a C compiler with OpenMP, and the SAC DSP libraries used by the existing Butterworth filters. Those libraries supply filtering functions; SAC waveform I/O is not used. Set `SAC_PREFIX` or `OMP_PREFIX` if your libraries are outside the default locations.
+Use Python with ObsPy and NumPy, a C compiler with OpenMP, and the SAC DSP libraries for the Butterworth filters. Install the requirements together so ObsPy 1.4.2 has a compatible version of setuptools. Set `SAC_PREFIX` or `OMP_PREFIX` if your libraries are outside the default locations.
 
 ```sh
 python3 -m pip install -r requirements.txt
@@ -57,15 +58,22 @@ This writes `dt.cc` and `dt.cc.json` in the working directory. `dt.cc.json` reco
 
 ## Input organization
 
-| Mode | Folder | Time reference |
-|---|---|---|
-| `-F0` daily | `waveforms/YYYYMMDD/*.mseed` | Midnight UTC on that date |
-| `-F1` event-cut | `waveforms/eventID/*.mseed` | UTC event origin in `event.sel` |
+Use the same command for both formats. The `-F` flag selects the directory layout. Place the files directly under the date or event ID.
 
-Filenames are unrestricted: MiniSEED record headers identify network, station, location and channel. Components may occupy separate files or multichannel files. The demo files keep their absolute UTC sample timestamps even when shared by the two input modes. `event.sel` uses the hypoDD date/time format `YYYYMMDD HHMMSScc` (centiseconds), followed by latitude, longitude, depth, magnitude, horizontal error, vertical error, RMS and event ID.
+| Mode | Example paths | Time reference |
+|---|---|---|
+| `-F0` daily | `waveforms/20190704/PB.B917.mseed`, `waveforms/20190704/PB.B918.EHZ.SAC` | Midnight UTC on that date |
+| `-F1` event-cut | `waveforms/7/PB.B917.EHZ`, `waveforms/7/PB.B918.ms` | Origin of event 7 |
+
+- **MiniSEED 2** uses absolute UTC timestamps and the network, station, location and channel in each record. A file can contain multiple channels.
+- **Binary SAC** accepts evenly sampled time series in either byte order. FDTCC2 reads `KNETWK`, `KSTNM`, `KHOLE` and `KCMPNM`. To supply missing network, station or channel codes, use `NET.STA.CHA` or `NET.STA.CHA.sac`. Supplied codes must agree with existing fields.
+- For an event-cut SAC file with an origin marker, the first sample is `B - O` seconds from the event origin. Daily files, files in a directory shared by multiple events, and cuts without `O` use the SAC reference clock plus `B`. Give these files valid UTC headers. When comparing formats, make sure the SAC origin and UTC catalog time describe the same event.
+- Use one format and one location code per network, station and channel within each folder. For example, you can combine SAC verticals with MiniSEED horizontals. If both formats supply the same channel in one folder, FDTCC2 reports a conflict. The output file `dt.cc.json` records the detected format and SAC file count.
+
+`event.sel` uses the hypoDD date/time format `YYYYMMDD HHMMSScc` (centiseconds), followed by latitude, longitude, depth, magnitude, horizontal error, vertical error, RMS and event ID.
 
 - The station file uses `longitude latitude network station channel elevation_km`. The channel's first two letters select the E, N and Z component family. Station codes must be unique because phase picks identify stations without a network code.
-- Select one location code for each station/channel. Conflicting locations, sample rates, off-grid segments, and overlapping samples produce errors. Identical overlaps and contiguous split records are supported.
+- Conflicting sample rates, off-grid segments and conflicting overlapping samples produce errors. Identical overlaps and contiguous split records are supported.
 - Gaps are kept as separate segments. A component is unavailable if its analysis window, including the one-second filter padding, intersects a gap or extends outside the recorded coverage. Missing samples are not filled with zeros or interpolated. Other valid windows remain eligible.
 - Daily windows crossing midnight need actual adjacent-day samples in that date folder. Directory links can share a waveform file between folders without duplicating it.
 - The requested `-D` sample interval must match the selected waveforms. FDTCC does not resample, remove instrument responses or rotate sensor axes. Prepare consistent recordings and E/N/Z orientations before correlation.
@@ -79,8 +87,9 @@ See [FDTCC-method.md](FDTCC-method.md) for component selection, filtering and pa
 ```sh
 python3 tests/test_release.py --report test-results.json
 python3 tests/s_components.py
+python3 tests/s_components.py --format sac
 ```
 
-The release suite checks both modes, known P/S lags, midnight timing at 50–1000 Hz, STEIM1/2, INT32 and FLOAT32/64 encodings, polarity, component availability, gaps and overlaps, invalid inputs, output preservation, parallel runs and the bundled reference output. The component suite checks 158 combinations and quality-control cases using MiniSEED only.
+The release suite compares SAC, MiniSEED and mixed runs in both modes against the bundled reference output. It checks both SAC byte orders, known P/S lags, midnight timing at 50–1000 Hz, STEIM1/2, INT32 and FLOAT32/64 encodings, polarity, component availability, gaps and overlaps, invalid inputs, output preservation and parallel runs. The component suite checks the same 158 combinations and quality-control cases for each format.
 
-The local validation environment is macOS arm64, Python 3.11.7, ObsPy 1.4.2 and NumPy 1.26.2. Linux build rules are provided, but this revision still needs a Linux build/test run before Linux release qualification. Windows builds and MiniSEED 3 are not supported by this package.
+The dual-format validation environment is macOS arm64, Python 3.12.11, ObsPy 1.4.2 and NumPy 1.26.4. Linux build rules are provided, but this revision still needs a Linux build/test run before Linux release qualification. Windows builds and MiniSEED 3 are not supported by this package.

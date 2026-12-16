@@ -20,10 +20,10 @@ from obspy import Stream,Trace,UTCDateTime,read
 spec=importlib.util.spec_from_file_location('format_fixtures',CANDIDATE/'tests/formats.py')
 fixtures=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixtures)
 @contextlib.contextmanager
-def fixture(mode=1):
+def fixture(mode=1, fmt='mseed'):
     with tempfile.TemporaryDirectory(prefix='extra-',dir=None) as tmp:
         case=Path(tmp)
-        fixtures.fixture(case,mode,'mseed')
+        fixtures.fixture(case,mode,fmt)
         for name in ['station.dat','event.sel','dt.ct','hypoDD.pha']:
             shutil.copy2(CANDIDATE/'Demo'/name,case/name)
         (case/'ttdb.txt').symlink_to(CANDIDATE/'Demo/tt_db/ttdb.txt')
@@ -140,7 +140,16 @@ def synthetic(mode,delta,p_shift,s_shift,components='ENZ',flip=False,
                 tr=Trace(data,header=dict(network='XX',station='TEST',channel='HH'+comp,
                     delta=delta,starttime=origin-5))
                 streams+=tr
-            streams.write(str(folder/'native.ms'),format='MSEED',encoding=encoding,reclen=512)
+            if encoding == 'SAC':
+                for tr in streams:
+                    if mode:
+                        # Relative event timing must use B - O even when
+                        # the SAC reference clock differs from the catalog.
+                        tr.stats.starttime = UTCDateTime(0)
+                        tr.stats.sac = dict(o=5.)
+                    tr.write(str(folder / f'{tr.id}.sac'), format='SAC')
+            else:
+                streams.write(str(folder/'native.ms'),format='MSEED',encoding=encoding,reclen=512)
         (case/'event.sel').write_text('\n'.join(catalog)+'\n')
         (case/'hypoDD.pha').write_text('\n'.join(phases)+'\n')
         (case/'dt.ct').write_text(('# 9001 101' if reverse else '# 101 9001')+'\nTEST 3 3 1 P\nTEST 8 8 1 S\n')

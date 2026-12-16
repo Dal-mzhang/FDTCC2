@@ -4,8 +4,8 @@
                              Dalhouise University         
                                  Nov. 15 2019		
 
-# MiniSEED-only revision (2026): Miao Zhang, with assistance from Codex.
-# Create dt.cc from daily or event-cut MiniSEED samples supplied in memory.
+# FDTCC2 revision (2026): Miao Zhang, with assistance from Codex.
+# Create dt.cc from daily or event-cut SAC and MiniSEED samples supplied in memory.
 #
 #  -------|-----------|------------------|------
 #             (wb)   pick      (wa)
@@ -220,8 +220,7 @@ static float *read_arrival(const char *path, double pick, float before, float af
         free(wave);
         return NULL;
     }
-    /* The input adapter marks internal MiniSEED gaps with NaN. Require
-       continuous data throughout the cut, including the filter padding. */
+    /* Require finite samples throughout the cut, including the filter padding. */
     for (int i = 0; i < hd.npts; i++) {
         if (!isfinite(wave[i])) {
             free(wave);
@@ -321,11 +320,10 @@ int fdtcc_main(int argc, char** argv)
                         "picks and their maximum shift length\n");
         fprintf(stderr, "	-D: sampling interval, CC threshold, SNR threshold, max arrival time diff of the pick pair\n");
         fprintf(stderr, "	-G: ranges and grids in horizontal direction and depth (in traveltime table)\n");
-        fprintf(stderr, "	-F: input data format (0: continuous data; 1: event segments)\n");
+        fprintf(stderr, "	-F: waveform layout (0: continuous data; 1: event segments)\n");
         fprintf(stderr, "	-B: waveform bandpass filtering (e.g., 2/8; "
                         "-1/-1: no filter applied).\n");
-        fprintf(stderr, "         SAC name format: date/net.sta.comp, e.g., 20210101/AA.BBBB.HHZ\n"
-                        "                           or eventID/net.sta.comop, e.g., 8/AA.BBBB.HHZ).\n");
+        fprintf(stderr, "        Place binary SAC or MiniSEED 2 files in YYYYMMDD or event-ID folders.\n");
         exit(-1);
     }
     strcpy(staDir, argv[7]);

@@ -1,4 +1,4 @@
-"""Portable MiniSEED-only release tests. Run with the active ObsPy interpreter."""
+"""Portable SAC and MiniSEED release tests. Run with the active ObsPy interpreter."""
 import argparse
 import concurrent.futures
 import itertools
@@ -20,7 +20,62 @@ ROOT=s.ROOT
 
 def bundle(case):return case/'waves/7/bundle.ms'
 
-def split_and_gap(cut,gap,retained):
+def format_parity(mode, fmt):
+    with s.fixture(mode, fmt) as case:
+        paths = [p for p in (case/'waves').rglob('*') if p.is_file()]
+        original = {p: p.read_bytes() for p in paths}
+        expected = (ROOT/'Demo/dt.cc').read_bytes()
+        assert s.success(case, mode=mode) == expected
+        report = json.loads((case/'dt.cc.json').read_text())
+        assert report['input_format'] == ('SAC' if fmt == 'sac' else 'SAC + MiniSEED 2')
+        assert report['sac_files_read'] == sum(p.name != 'bundle.ms' for p in paths)
+        assert report['sac_files_written'] == 0
+        assert set(report['waveform_files']) == {str(p.resolve()) for p in paths}
+        assert report['phase_measurements'] == 5
+        assert all(p.read_bytes() == data for p, data in original.items())
+
+
+def shared_sac_directory():
+    with s.fixture(0, 'sac') as case:
+        daily = case/'waves/20190704'
+        for path in daily.iterdir():
+            tr = read(str(path), format='SAC')[0]
+            tr.stats.sac.o = 0.
+            tr.write(str(path), format='SAC')
+        for event in ('1', '7'):
+            (case/'waves'/event).symlink_to(daily, target_is_directory=True)
+        assert s.success(case, mode=1) == (ROOT/'Demo/dt.cc').read_bytes()
+        report = json.loads((case/'dt.cc.json').read_text())
+        assert report['sac_files_read'] == 9
+
+
+def sac_rejection(kind):
+    with s.fixture() as case:
+        path = bundle(case)
+        stream = read(str(path), format='MSEED')
+        tr = stream[0]
+        if kind != 'duplicate_format':
+            stream.remove(tr)
+            stream.write(str(path), format='MSEED')
+        if kind == 'wrong_interval':
+            tr.stats.delta = .02
+        if kind == 'nonfinite':
+            tr.data[0] = np.nan
+        sac = path.with_name('input.sac')
+        tr.write(str(sac), format='SAC')
+        if kind == 'truncated':
+            sac.write_bytes(sac.read_bytes()[:-4])
+        previous = [case/'dt.cc', case/'dt.cc.json']
+        for output in previous:
+            output.write_bytes(b'previous')
+        result = s.invoke(case)
+        messages = dict(duplicate_format='Both SAC and MiniSEED', wrong_interval='Incompatible sample interval',
+                        nonfinite='Nonfinite', truncated='Cannot read')
+        assert result.returncode and messages[kind] in result.stderr, result.stderr
+        assert all(output.read_bytes() == b'previous' for output in previous)
+
+
+def split_and_gap(cut,gap,retained,fmt='mseed'):
     with s.fixture() as case:
         baseline=s.success(case);path=bundle(case);stream=read(str(path),format='MSEED')
         tr=stream.select(station='B918',channel='EHZ')[0];others=stream.copy();others.remove(others.select(id=tr.id)[0])
@@ -30,8 +85,13 @@ def split_and_gap(cut,gap,retained):
             cut=round((origin+4.6652-tr.stats.starttime)*tr.stats.sampling_rate)-3
         def section(start,stop):
             part=tr.copy();part.data=part.data[start:stop].copy();part.stats.starttime+=start*part.stats.delta;return part
-        (others+section(0,cut)).write(str(path),format='MSEED',reclen=512)
-        section(cut+gap,len(tr)).write(str(path.with_name('part2.ms')),format='MSEED',reclen=512)
+        if fmt == 'sac':
+            others.write(str(path), format='MSEED', reclen=512)
+            section(0, cut).write(str(path.with_name('part1.sac')), format='SAC')
+            section(cut+gap, len(tr)).write(str(path.with_name('part2.sac')), format='SAC')
+        else:
+            (others+section(0,cut)).write(str(path),format='MSEED',reclen=512)
+            section(cut+gap,len(tr)).write(str(path.with_name('part2.ms')),format='MSEED',reclen=512)
         result=s.success(case)
         filtered=b''.join(row for row in baseline.splitlines(keepends=True)
             if not (row.split()[0]==b'B918' and row.split()[-1]==b'P'))
@@ -57,9 +117,8 @@ def negative_mutation(kind):
         elif kind=='empty_pairs':(case/'dt.ct').write_text('')
         elif kind=='ascii_numeric_underscore':
             p=case/'station.dat';p.write_text(p.read_text().replace('0.908','0.9_08'))
-        elif kind=='sac_file':
-            # Fake non-MiniSEED bytes ensure no format auto-detection fallback.
-            (bundle(case).with_name('forbidden.sac')).write_bytes(bytes(632))
+        elif kind=='invalid_sac':
+            (bundle(case).with_name('invalid.sac')).write_bytes(bytes(632))
         elif kind=='truncated_file':
             p=bundle(case);p.write_bytes(p.read_bytes()[:40])
         else:raise ValueError(kind)
@@ -105,8 +164,6 @@ def no_waveform_staging():
         report=json.loads((case/'dt.cc.json').read_text())
         assert report['input_format']=='MiniSEED 2' and report['sac_files_read']==report['sac_files_written']==0
         assert len(report['waveform_files'])==2
-        source=(ROOT/'python/fdtcc.py').read_text()
-        assert 'SACTrace' not in source and "format='MSEED'" in source
         assert all(p.suffix.lower() not in ['.sac'] for p in case.rglob('*'))
 
 def main():
@@ -124,11 +181,18 @@ def main():
         if not record['passed']:print(record['error'],flush=True)
     for mode in [0,1]:
         for threads in [1,4]:check(f'python_demo_mode{mode}_threads{threads}',lambda m=mode,t=threads:s.demo(m,t))
+        for fmt in ('sac', 'mixed'):
+            check(f'{fmt}_reference_mode{mode}', lambda m=mode, f=fmt: format_parity(m, f))
+        check(f'sac_timing_mode{mode}', lambda m=mode: s.synthetic(m, .001, .02, -.04, encoding='SAC'))
+    for kind in ('duplicate_format', 'wrong_interval', 'nonfinite', 'truncated'):
+        check(f'sac_{kind}', lambda k=kind: sac_rejection(k))
+    check('sac_shared_directory_utc', shared_sac_directory)
     check('demo_invalid_arguments_and_dry_run',s.demo_invalid)
     check('catalog_phase_order_and_thread_invariance',s.order_invariance)
     check('identical_partial_overlap',s.overlap_identical)
     for cut,gap,retained in [(2000,0,True),(2000,1,True),(965,15,False)]:
         check(f'split_cut{cut}_gap{gap}',lambda c=cut,g=gap,r=retained:split_and_gap(c,g,r))
+        check(f'sac_split_cut{cut}_gap{gap}',lambda c=cut,g=gap,r=retained:split_and_gap(c,g,r,'sac'))
     negatives={
       'incomplete_window':{'-W':'-W0.2/1'},'incomplete_thresholds':{'-D':'-D0.01/0.7'},
       'nan_threshold':{'-D':'-D0.01/nan/1/2'},'correlation_above_one':{'-D':'-D0.01/1.2/1/2'},
@@ -139,7 +203,7 @@ def main():
       'wrong_grid_spacing':{'-G':'-G3/20/0.03/2'}}
     for name,flags in negatives.items():check(name,lambda n=name,f=flags:s.negative(n,flags=f))
     for kind in ['location','overlap','nonfinite_samples','corrupt_file','duplicate_station',
-                 'duplicate_phase','self_pair','empty_pairs','ascii_numeric_underscore','sac_file','truncated_file']:
+                 'duplicate_phase','self_pair','empty_pairs','ascii_numeric_underscore','invalid_sac','truncated_file']:
         check(kind,lambda k=kind:negative_mutation(k))
     check('off_sample_grid',lambda:s.negative('offgrid',mutate=s.mismatch_grid))
     check('conflicting_sample_rates',lambda:s.negative('rate',mutate=s.mismatch_rate))

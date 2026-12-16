@@ -1,3 +1,21 @@
+FDTCC2 SAC and MiniSEED 2 checks, 2026-12-15
+
+Tested on macOS 14.3 arm64 with Python 3.12.11. A clean installation from
+requirements.txt selected ObsPy 1.4.2, NumPy 1.26.4 and setuptools 80.10.2.
+
+PASS  95/95   python3 tests/test_release.py
+PASS 158/158  python3 tests/s_components.py
+PASS 158/158  python3 tests/s_components.py --format sac
+
+Daily and event-cut SAC, MiniSEED and mixed inputs reproduced Demo/dt.cc
+byte for byte. The original extensionless FDTCC SAC demo also reproduced
+the reference in both modes. The release suite checks SAC byte order,
+relative origin markers, UTC timing in shared directories, gaps and split
+files, conflicting formats, sample intervals and preservation of outputs
+when input validation fails.
+
+The following results are historical and apply to the earlier revision.
+
 FDTCC MiniSEED-only release checks, 2026-12-06
 
 Local platform: macOS arm64; Python 3.11.7; ObsPy 1.4.2; NumPy 1.26.2.

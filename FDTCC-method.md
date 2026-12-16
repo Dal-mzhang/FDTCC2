@@ -2,13 +2,13 @@
 
 Original implementation: Min Liu and Miao Zhang.
 
-MiniSEED-only revision: Miao Zhang, with assistance from Codex.
+FDTCC2 revision: Miao Zhang, with assistance from Codex.
 
-FDTCC measures phase differential travel times between selected earthquake pairs. The output can be used by hypoDD, GrowClust and other compatible relocation programs. This revision uses MiniSEED 2 waveforms exclusively; it does not read, convert or write SAC waveforms.
+FDTCC measures phase differential travel times between selected earthquake pairs. The output can be used by hypoDD, GrowClust and other compatible relocation programs. ObsPy reads binary SAC and MiniSEED 2 directly into memory.
 
 ## Detailed changes from the original version
 
-The comparison below uses the original GitHub version at [commit 86b4992](https://github.com/Dal-mzhang/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a). The waveform-input row describes the current MiniSEED-only revision; the original SAC reader is no longer included.
+The comparison below uses the original GitHub version at [commit 86b4992](https://github.com/Dal-mzhang/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a).
 
 | Area | Change and effect |
 |---|---|
@@ -17,9 +17,9 @@ The comparison below uses the original GitHub version at [commit 86b4992](https:
 | Correlation | P and S use double-precision waveform products, reject zero-energy normalization windows, and search both endpoints of the permitted lag interval. These changes affect very small or large amplitudes and shifts at the positive search limit. The original point-count expression could omit that positive endpoint; the revision uses `Npoint = 2 * ref_shift`. |
 | Catalogs and picks | Event pairs and phase picks are matched by catalog ID. Sparse IDs are supported, duplicate catalog IDs and unknown IDs in pair headers produce errors, and pick storage grows with the number of observed phases. |
 | Travel times | The code checks the table dimensions and spacing against the supplied grid parameters, indexes the actual grid, and reports out-of-range lookups. It also handles REAL tables whose first distance node is one grid step from zero. |
-| MiniSEED input and filtering | Waveform reads check sample intervals and require complete analysis-window coverage, including filter padding. Gaps and missing edge samples make the affected component unavailable. No SAC waveforms or intermediate waveform copies are created. The taper handles short traces for which its rounded taper length is zero. |
-| Daily timing | Absolute daily pick times and window bounds use double precision. Sample offsets are computed relative to MiniSEED UTC timestamps, correcting observed late-day sample-alignment errors at higher sampling rates. |
-| Command line and build | The revision checks input records, option arguments and dimensions. The Makefile supports configurable compiler, SAC DSP and OpenMP settings, including Apple Clang with Homebrew libomp, and creates the library output directory during the build. SAC libraries are retained for filtering mathematics, not waveform file I/O. |
+| Waveform input and filtering | SAC and MiniSEED share sample interval and coverage checks. A gap or missing edge sample in the padded window makes the affected component unavailable. The taper handles short traces for which its rounded taper length is zero. |
+| Daily timing | Absolute daily pick times and window bounds use double precision. Sample offsets are computed relative to the UTC start of each trace. |
+| Command line and build | The revision checks input records, option arguments and dimensions. The Makefile supports configurable compiler, SAC DSP and OpenMP settings, including Apple Clang with Homebrew libomp, and creates the library output directory during the build. |
 
 ### Separate filters for SNR and cross-correlation
 
@@ -52,11 +52,13 @@ The component-selection priority is based on availability, before SNR rejection.
 
 Each selected component must have positive finite noise power and finite signal power. With E+N, each event must pass the threshold on the mean of its two component SNRs. A single component uses its own SNR. Empty noise/signal windows and zero noise power reject the affected measurement. Individual zero-valued samples are allowed.
 
-With filtering enabled, each padded window is demeaned, detrended and tapered. A two-pole, one-pass Butterworth filter supplies SNR samples, avoiding backward ringing into the pre-arrival noise. A four-pole, two-pass Butterworth filter supplies correlation samples. The existing SAC DSP library implements these filters, but no SAC waveform I/O code is present in the reader or compiled kernel sources.
+With filtering enabled, each padded window is demeaned, detrended and tapered. A two-pole, one-pass Butterworth filter supplies SNR samples, avoiding backward ringing into the pre-arrival noise. A four-pole, two-pass Butterworth filter supplies correlation samples. The SAC DSP library implements these filters for both input formats.
 
 ## Timing and data integrity
 
-MiniSEED UTC timestamps and catalog origins define the sample alignment. Absolute daily pick times and window bounds use double precision. The reader computes sample offsets relative to each record's start using the original sample rate. This corrects the higher-rate, late-day rounding problem in the former single-precision daily cutting path. No resampling, response removal or rotation is performed inside FDTCC.
+MiniSEED uses the record UTC timestamps. In a single-event folder, a SAC trace with an origin marker starts at the catalog origin plus `B - O`. For daily recordings, directories shared by multiple events, or traces without an origin marker, the start is the SAC reference time plus `B`. This lets legacy event cuts retain their origin-relative timing while shared recordings use a common UTC clock.
+
+Absolute daily pick times and window bounds use double precision. When the requested interval rounds to the exact SAC `DELTA` value in float32, the reader uses the requested interval at full precision to avoid accumulating roundoff. FDTCC uses the recorded samples directly, without resampling, response removal or rotation.
 
 Source segments must share one sample grid and sample rate for each channel. Identical overlaps are accepted; conflicting overlaps are errors. Gaps remain gaps, and every padded window requires complete coverage. Waveform values are represented as float32 for the existing C/DSP correlation calculations; nonfinite or overflowing values are rejected. Files are decoded once for each physical input folder within a run and retained in memory.
 
@@ -71,6 +73,7 @@ make -C src
 python3 Demo/runFDTCC.py
 python3 tests/test_release.py
 python3 tests/s_components.py
+python3 tests/s_components.py --format sac
 ```
 
 ## Citation

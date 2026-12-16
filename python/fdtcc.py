@@ -1,4 +1,4 @@
-"""MiniSEED-only FDTCC input, validation, and in-memory C-kernel interface."""
+"""SAC and MiniSEED input, validation, and in-memory FDTCC kernel interface."""
 import bisect
 from collections import defaultdict
 import ctypes as ct
@@ -15,6 +15,9 @@ import threading
 
 import numpy as np
 from obspy import UTCDateTime, read
+from obspy.io.mseed.core import _is_mseed
+from obspy.io.sac.core import _is_sac
+from obspy.io.sac.util import get_sac_reftime
 
 ROOT=Path(__file__).resolve().parents[1]
 NUMBER=re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
@@ -130,31 +133,100 @@ def validate(job):
         finite(f[:8],'travel-time table')
         if max(map(len,f[8:]))>9:raise ValueError('Travel-time phase code is too long')
     if not 1<=table_rows<=100000:raise ValueError('Travel-time table must have 1..100000 rows')
-    index={};inventory=[]
-    for folder,reference in folders.items():
-        directory=waves/folder
-        if not directory.is_dir():continue
-        physical=str(directory.resolve())
-        if physical in index:continue
-        owners={};groups=defaultdict(list)
-        for path in sorted(directory.iterdir()):
-            if not path.is_file() or path.name.startswith('.') or path.suffix.lower() in ['.txt','.xml','.json','.log']:continue
-            try:stream=read(str(path),format='MSEED',headonly=True)
-            except Exception as exc:raise ValueError(f'MiniSEED-only input: cannot decode {path.name}: {exc}') from exc
-            selected=False
+    index_waveforms(job, waves, folders, wanted)
+
+
+def prepare_sac(stats, path, origin, delta):
+    header = stats.sac
+    if header.get('iftype') != 1 or header.get('leven') != 1 or stats.npts < 1:
+        raise ValueError('Expected a nonempty, evenly sampled SAC time series')
+    if not math.isfinite(header.get('b', math.nan)) or not math.isfinite(header.delta):
+        raise ValueError('SAC requires finite B and DELTA values')
+
+    # Legacy FDTCC files sometimes carry station codes only in the filename.
+    if not (stats.network and stats.station and stats.channel):
+        stem = path.stem if path.suffix.lower() == '.sac' else path.name
+        codes = stem.split('.')
+        if len(codes) != 3 or not all(codes):
+            raise ValueError('Missing SAC identifiers. Supply KNETWK, KSTNM and KCMPNM or name the file NET.STA.CHA')
+        for key, code in zip(('network', 'station', 'channel'), codes):
+            if stats[key] and stats[key] != code:
+                raise ValueError(f'SAC {key} conflicts with the filename')
+            stats[key] = code
+
+    # An event cut can have only relative timing. A shared recording must
+    # have a common UTC clock because one O cannot describe multiple events.
+    if origin is not None and 'o' in header:
+        if not math.isfinite(header.o):
+            raise ValueError('Invalid SAC origin marker O')
+        stats.starttime = UTCDateTime(origin) + (float(header.b) - float(header.o))
+    else:
+        # ObsPy silently substitutes the Unix epoch for an invalid NZ time.
+        stats.starttime = get_sac_reftime(header) + float(header.b)
+
+    # Avoid accumulating float32 DELTA roundoff over a full day of samples.
+    if header.delta == np.float32(delta):
+        stats.delta = delta
+
+
+def read_waveforms(path, fmt, origin, delta, *, headonly=False):
+    try:
+        stream = read(str(path), format=fmt, headonly=headonly)
+        if fmt == 'SAC':
+            prepare_sac(stream[0].stats, path, origin, delta)
+        return stream
+    except Exception as exc:
+        raise ValueError(f'Cannot read {path} as binary SAC or MiniSEED 2: {exc}') from exc
+
+
+def index_waveforms(job, waves, folders, wanted):
+    specs = {}
+    references = defaultdict(list)
+    for folder, reference in folders.items():
+        directory = str((waves / folder).resolve())
+        specs[folder] = dict(directory=directory, reference=reference)
+        references[directory].append(reference)
+
+    index = {}
+    formats = {}
+    for directory, times in references.items():
+        if not Path(directory).is_dir():
+            continue
+        origin = times[0] if job['mode'] == 1 and len(times) == 1 else None
+        owners = {}
+        groups = defaultdict(list)
+        for path in sorted(Path(directory).iterdir()):
+            if not path.is_file() or path.name.startswith('.') or path.suffix.lower() in ('.txt', '.xml', '.json', '.log'):
+                continue
+            # Check the record signature first. INT32 MiniSEED samples can
+            # look like the numeric header fields used by the SAC probe.
+            if _is_mseed(str(path)):
+                fmt = 'MSEED'
+            elif _is_sac(str(path)):
+                fmt = 'SAC'
+            else:
+                raise ValueError(f'Cannot read {path}. Expected binary SAC or MiniSEED 2')
+            stream = read_waveforms(path, fmt, origin, job['delta'], headonly=True)
             for tr in stream:
-                name='.'.join([tr.stats.network,tr.stats.station,tr.stats.channel])
-                if name not in wanted:continue
-                if name in owners and owners[name]!=tr.id:raise ValueError(f'Ambiguous location codes for {folder}/{name}')
-                if abs(tr.stats.delta-job['delta'])>1e-5*job['delta']:raise ValueError(f'Incompatible sample interval for {tr.id}; resample explicitly before FDTCC')
-                owners[name]=tr.id;selected=True
-                resolved=str(path.resolve())
-                if resolved not in groups[tr.id]:groups[tr.id].append(resolved)
-            if selected:inventory.append(str(path.resolve()))
-        index[physical]=dict(groups)
-    if not any(index.values()):raise ValueError('No matching MiniSEED channels were found')
-    job.update(folders={f:dict(directory=str((waves/f).resolve()),reference=t) for f,t in folders.items()},
-               index=index,waveforms=sorted(set(inventory)))
+                name = '.'.join((tr.stats.network, tr.stats.station, tr.stats.channel))
+                if name not in wanted:
+                    continue
+                if name in owners:
+                    previous_id, previous_fmt = owners[name]
+                    if previous_id != tr.id:
+                        raise ValueError(f'Ambiguous location codes for {directory}/{name}')
+                    if previous_fmt != fmt:
+                        raise ValueError(f'Both SAC and MiniSEED supply {directory}/{name}. Select one format per channel')
+                if abs(tr.stats.delta - job['delta']) > 1e-5 * job['delta']:
+                    raise ValueError(f'Incompatible sample interval for {tr.id}. Resample explicitly before FDTCC')
+                owners[name] = (tr.id, fmt)
+                formats[str(path)] = fmt
+                if str(path) not in groups[tr.id]:
+                    groups[tr.id].append(str(path))
+        index[directory] = dict(groups=groups, origin=origin)
+    if not formats:
+        raise ValueError('No matching MiniSEED or SAC channels were found')
+    job.update(folders=specs, index=index, formats=formats)
 
 class Waveforms:
     def __init__(self,job):
@@ -162,10 +234,14 @@ class Waveforms:
 
     def load(self,directory):
         if directory in self.cache:return self.cache[directory]
-        groups=self.job['index'].get(directory,{})
+        entry = self.job['index'].get(directory)
+        if entry is None:
+            return {}
+        groups = entry['groups']
         parts=defaultdict(list)
         for path in sorted({p for paths in groups.values() for p in paths}):
-            for tr in read(path,format='MSEED'):
+            fmt = self.job['formats'][path]
+            for tr in read_waveforms(Path(path), fmt, entry['origin'], self.job['delta']):
                 if tr.id in groups and path in groups[tr.id]:parts[tr.id].append(tr)
         channels={}
         for trace_id,traces in parts.items():
@@ -237,8 +313,14 @@ def worker(jobfile):
         difference,cc=finite(f[1:3],'kernel output')
         if not 0<cc<=1.000001:raise ValueError('Invalid correlation in kernel output')
         measurements+=1
-    report=dict(input_format='MiniSEED 2',sac_files_read=0,sac_files_written=0,
-        waveform_files=job['waveforms'],waveform_window_reads=store.windows,
+    # Report physical files once, including recordings linked into several folders.
+    formats = {str(Path(path).resolve()): fmt for path, fmt in job['formats'].items()}
+    sac_count = sum(fmt == 'SAC' for fmt in formats.values())
+    input_format = 'MiniSEED 2'
+    if sac_count:
+        input_format = 'SAC' if sac_count == len(formats) else 'SAC + MiniSEED 2'
+    report=dict(input_format=input_format,sac_files_read=sac_count,sac_files_written=0,
+        waveform_files=sorted(formats),waveform_window_reads=store.windows,
         unavailable_windows=store.unavailable,phase_measurements=measurements,
         flags=job['flags'],sample_interval_seconds=job['delta'])
     Path('run_report.json').write_text(json.dumps(report,indent=2)+'\n')
@@ -253,7 +335,9 @@ def atomic_copy(source,destination):
         finally:pending.unlink(missing_ok=True)
 
 def run(args):
-    if args in [['--help'],['-h']]:print(USAGE+'\nMiniSEED 2 input only; no waveform conversion or SAC staging.');return 0
+    if args in [['--help'],['-h']]:
+        print(USAGE + '\nBinary SAC and MiniSEED 2 are detected automatically. Use -F0 for daily files or -F1 for event cuts.')
+        return 0
     job=parse(args);validate(job)
     suffix='dylib' if sys.platform=='darwin' else 'so'
     library=ROOT/f'bin/libfdtcc.{suffix}'

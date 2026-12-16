@@ -33,7 +33,7 @@ def main(argv=None):
     parser.add_argument("--mode", type=int, choices=(0, 1), default=1,
                         help="0: daily waveforms; 1: event-cut waveforms (default)")
     parser.add_argument("--waveforms", type=Path, default=HERE / "waveforms",
-                        help="waveform directory (default: bundled Demo/waveforms)")
+                        help="binary SAC and/or MiniSEED 2 directory (default: bundled Demo/waveforms)")
     parser.add_argument("--output-dir", type=Path, default=HERE,
                         help="directory for dt.cc (default: this Demo directory)")
     parser.add_argument("--threads", type=positive_integer,
