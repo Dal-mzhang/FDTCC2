@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased — SAC and MiniSEED 2 input
+## 2026-12-16 — Native SAC and MiniSEED 2 input
+
+[Installation and upgrade guide](INSTALL.md) · [Benchmark results and raw data](benchmarks/README.md)
 
 Developed by **Miao Zhang, with assistance from Codex**. The original FDTCC implementation was developed by **Min Liu and Miao Zhang**; its license and citations are retained.
 

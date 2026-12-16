@@ -1,0 +1,17 @@
+PASS unchanged waveform file hashes 2250
+PASS reproducible dt.cc for all 81 scenario and version combinations
+PASS consistent formats, measurement details and rejection diagnostics in 20 comparisons
+PASS identical to original in equal-event
+PASS identical to original in equal-cuts
+PASS identical to original in fixed-clock
+PASS controls, threads, batch sizes, missing stations and JSON details
+dense MinLiu distinct station/phase/time/CC rows 12
+dense SAC distinct station/phase/time/CC rows 5
+fixed-clock MinLiu distinct station/phase/time/CC rows 5
+fixed-clock SAC distinct station/phase/time/CC rows 5
+equal-dense MinLiu distinct station/phase/time/CC rows 15
+equal-dense SAC distinct station/phase/time/CC rows 5
+PASS local daily synthetic pairs match the synthetic event cuts
+PASS no residual FDTCC staging directories
+Measured executions excluding separate memory runs 228
+Separate RSS executions 15

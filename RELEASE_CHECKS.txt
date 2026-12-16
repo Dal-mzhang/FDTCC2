@@ -17,7 +17,7 @@ changes inside a file, record boundaries, cache eviction and re-reading.
 The suite also verifies legacy SAC clocks, gap and overlap handling,
 time precision, rejected inputs, output rollback and ordered batching.
 
-Comparison of the native release, FDTCC2 b3d9899 and MinLiu19/FDTCC
+Comparison of the native release, FDTCC2 70df2ed and MinLiu19/FDTCC
 86b4992. Each row uses the median of three elapsed times in seconds.
 All builds used the same compiler and optimization setting. The clock
 includes process startup, reading and validation, calculation and writing.
@@ -96,7 +96,7 @@ outputs after a failed rename. The worker directory contained only links
 to controls and the two final outputs. No disk index or waveform copies
 were created during processing.
 
-Additional local comparisons against dual-format commit 434e513
+Additional local comparisons against dual-format commit 0fcb297
 
 PASS  18 synthetic events with 153 shuffled pairs, varied observed picks
       and theoretical fallbacks. Both layouts, all three format choices
@@ -114,7 +114,7 @@ are medians of three runs per build and format. RSS is the worker peak,
 excluding the separate launcher. Wall time includes process startup.
 
 Input        Worker RSS (MiB)       Reduction    Wall time (s)
-             434e513   revised                   434e513   revised
+             0fcb297   revised                   0fcb297   revised
 SAC           421.30     47.91         88.6%        0.405     0.234
 MiniSEED 2    413.72     50.62         87.8%        0.585     0.615
 

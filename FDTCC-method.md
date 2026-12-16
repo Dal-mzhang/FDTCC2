@@ -8,7 +8,7 @@ FDTCC measures phase differential travel times between selected earthquake pairs
 
 ## Detailed changes from the original version
 
-The comparison below uses the original GitHub version at [commit 86b4992](https://github.com/Dal-mzhang/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a).
+The comparison below uses the original GitHub version at [commit 86b4992](https://github.com/MinLiu19/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a).
 
 | Area | Change and effect |
 |---|---|
@@ -84,14 +84,15 @@ Each station and phase of a pair is either accepted or counted once under `rejec
 
 Hold catalogs, observed picks, candidate pairs, travel-time tables and parameters fixed when comparing input readers or versions. Changes to an upstream locator or arrival ordering can change downstream relocation membership independently of waveform format. The bundled reference `Demo/dt.cc` is reproduced byte for byte by the direct MiniSEED demo.
 
-Run the Python demo and tests with the active ObsPy interpreter:
+See the [benchmark results](benchmarks/README.md) and [reproduction steps](benchmarks/reproduce/README.md) for controlled comparisons with the original SAC code. After [installation](INSTALL.md), use the active environment to check both formats.
 
 ```sh
 make -C src
-python3 Demo/runFDTCC.py
-python3 tests/test_release.py
-python3 tests/s_components.py
-python3 tests/s_components.py --format sac
+python Demo/runFDTCC.py --mode 1 --threads 4 --output-dir demo-output/event
+cmp Demo/dt.cc demo-output/event/dt.cc
+python tests/test_release.py
+python tests/s_components.py --format mseed
+python tests/s_components.py --format sac
 ```
 
 ## Citation
