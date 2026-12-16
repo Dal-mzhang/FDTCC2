@@ -22,14 +22,19 @@ endif
 all: FDTCC
 FDTCC: $(LIBRARY)
 
-$(LIBRARY): FDTCC.o waveform.o | $(BIN)
+OBJECTS = FDTCC.o waveform.o windows.o mseed_index.o
+
+$(LIBRARY): $(OBJECTS) | $(BIN)
 	$(CC) $(CFLAGS) $(SHARED_FLAGS) $(LDFLAGS) -o $@ $^ $(OPENMP_LDLIBS) -L$(SAC_PREFIX)/lib -lsac -lsacio -lm $(LDLIBS)
 
 %.o: %.c waveform.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC $(OPENMP_CFLAGS) -c -o $@ $<
 
+waveform.o windows.o: windows.h
+windows.o mseed_index.o: mseed_index.h
+
 $(BIN):
 	mkdir -p $@
 
 clean:
-	$(RM) FDTCC.o waveform.o
+	$(RM) $(OBJECTS)

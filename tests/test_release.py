@@ -16,6 +16,7 @@ import traceback
 import numpy as np
 from obspy import read,Stream
 import support as s
+from native_reads import native_record_reads
 
 ROOT=s.ROOT
 
@@ -38,6 +39,7 @@ def format_parity(mode, fmt):
 
 
 def check_report(case, report):
+    assert report['waveform_reader'] == 'native'
     expected = []
     for line in (case/'dt.cc').read_text().splitlines():
         fields = line.split()
@@ -141,10 +143,10 @@ def bounded_cache():
     sys.path.insert(0, str(ROOT/'python'))
     try:
         from waveforms import RecordCache, mseed_runs
+        path = ROOT/'Demo/waveforms/20190704/PB.B917.mseed'
+        run = mseed_runs(path, {'PB.B917.EHZ'}, .01)[('PB','B917','','EHZ')][0]
     finally:
         sys.path.pop(0)
-    path = ROOT/'Demo/waveforms/20190704/PB.B917.mseed'
-    run = mseed_runs(path, {'PB.B917.EHZ'}, .01)[('PB','B917','','EHZ')][0]
     expected = read(str(path)).select(channel='EHZ')[0].data
     cache = RecordCache(limit=1024)
     for start in (17, 11000, 17):
@@ -211,15 +213,23 @@ def sac_rejection(kind):
         if kind == 'nonfinite':
             tr.data[0] = np.nan
         sac = path.with_name('input.sac')
-        tr.write(str(sac), format='SAC')
+        tr.write(str(sac), format='SAC', byteorder='<')
         if kind == 'truncated':
             sac.write_bytes(sac.read_bytes()[:-4])
+        fields = {'partial_clock': (0, -12345), 'bad_day': (1, 367), 'uneven': (35, 0)}
+        if kind in fields:
+            word, value = fields[kind]
+            with sac.open('r+b') as src:
+                src.seek(280 + word * 4)
+                src.write(struct.pack('<i', value))
         previous = [case/'dt.cc', case/'dt.cc.json']
         for output in previous:
             output.write_bytes(b'previous')
         result = s.invoke(case)
         messages = dict(duplicate_format='Both SAC and MiniSEED', wrong_interval='Incompatible sample interval',
-                        nonfinite='Nonfinite', truncated='Cannot read')
+                        nonfinite='Nonfinite', truncated='Cannot read',
+                        partial_clock='Incomplete SAC reference clock',
+                        bad_day='Invalid SAC Julian day', uneven='evenly sampled')
         assert result.returncode and messages[kind] in result.stderr, result.stderr
         assert all(output.read_bytes() == b'previous' for output in previous)
 
@@ -344,12 +354,14 @@ def main():
         for fmt in ('sac', 'mixed'):
             check(f'{fmt}_reference_mode{mode}', lambda m=mode, f=fmt: format_parity(m, f))
         check(f'sac_timing_mode{mode}', lambda m=mode: s.synthetic(m, .001, .02, -.04, encoding='SAC'))
-    for kind in ('duplicate_format', 'wrong_interval', 'nonfinite', 'truncated'):
+    for kind in ('duplicate_format', 'wrong_interval', 'nonfinite', 'truncated',
+                 'partial_clock', 'bad_day', 'uneven'):
         check(f'sac_{kind}', lambda k=kind: sac_rejection(k))
     check('sac_shared_directory_utc', shared_sac_directory)
     check('sac_shared_file_utc', lambda: shared_sac_directory(True))
     check('legacy_daily_sac', lambda: relative_sac(0))
     check('legacy_event_sac', lambda: relative_sac(1))
+    check('native_record_reads', native_record_reads)
     check('bounded_record_cache', bounded_cache)
     check('publication_rollback', publication_rollback)
     for fmt in ('sac', 'mseed', 'mixed'):

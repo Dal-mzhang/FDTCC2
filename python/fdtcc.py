@@ -64,11 +64,14 @@ def finite(fields,label):
     return values
 
 def event_id(value):
-    if not re.fullmatch(r'[0-9]+',value) or not 1<=int(value)<=2147483647:raise ValueError(f'Invalid positive 32-bit event ID: {value}')
-    return int(value)
+    if value.isascii() and value.isdecimal():
+        eid = int(value)
+        if 1 <= eid <= 2147483647:
+            return eid
+    raise ValueError(f'Invalid positive 32-bit event ID: {value}')
 
 def validate(job):
-    from obspy import UTCDateTime
+    from datetime import date, time
     station,table,waves,catalog,pairs,phases=map(Path,job['paths'])
     wanted=set();stations=set()
     for line,f in lines(station):
@@ -82,6 +85,8 @@ def validate(job):
         stations.add(sta);wanted.update(f'{net}.{sta}.{channel[:2]}{c}' for c in 'ENZ')
     if not stations or len(stations)>120:raise ValueError('Station count must be 1..120')
     events=set();folders={}
+    days = {}
+    epoch = date(1970, 1, 1)
     for line,f in lines(catalog):
         if len(f)!=10 or not re.fullmatch(r'[0-9]{8}',f[0]) or not re.fullmatch(r'[0-9]{1,8}',f[1]):raise ValueError(f'Invalid event.sel record at line {line}')
         if len(' '.join(f))>=98:raise ValueError(f'Event record too long at line {line}')
@@ -90,11 +95,16 @@ def validate(job):
         value=finite(f[2:9],'event catalog')
         if not -90<=value[0]<=90 or not -180<=value[1]<=180 or value[2]<0:raise ValueError('Invalid event coordinates or depth')
         clock=f[1].zfill(8)
-        origin=UTCDateTime.strptime(f[0]+clock[:6],'%Y%m%d%H%M%S')+int(clock[6:])/100
-        midnight=UTCDateTime.strptime(f[0],'%Y%m%d')
+        if f[0] not in days:
+            day = date(int(f[0][:4]), int(f[0][4:6]), int(f[0][6:]))
+            days[f[0]] = (day - epoch).days * 86_400_000_000_000
+        midnight = days[f[0]]
+        stamp = time(int(clock[:2]), int(clock[2:4]), int(clock[4:6]))
+        seconds = (stamp.hour * 60 + stamp.minute) * 60 + stamp.second
+        origin = midnight + seconds * 1_000_000_000 + int(clock[6:]) * 10_000_000
         events.add(eid)
         folder=f[0] if job['mode']==0 else str(eid)
-        folders[folder]=str(midnight if job['mode']==0 else origin)
+        folders[folder]=midnight if job['mode']==0 else origin
     if not events or len(events)>30000:raise ValueError('Event count must be 1..30000')
     seen_pairs=set();has_pair=False
     for line,f in lines(pairs):
@@ -147,6 +157,7 @@ def peak_bytes():
 
 
 def worker(case, args):
+    from native_windows import native_windows
     from waveforms import CACHE_BYTES, Waveforms
 
     job = parse(args)
@@ -155,7 +166,7 @@ def worker(case, args):
     if not binary.is_file():
         raise ValueError('Build the kernel library first with make -C src')
     library = ct.CDLL(str(binary))
-    if not hasattr(library, 'fdtcc_configure'):
+    if not hasattr(library, 'fdtcc_begin_windows') or not hasattr(library, 'fdtcc_measurement_count'):
         raise ValueError('Rebuild the kernel library with make -B -C src')
     budget = int(os.environ.get('FDTCC_WINDOW_MIB', '128'))
     if not 1 <= budget <= 65536:
@@ -164,7 +175,7 @@ def worker(case, args):
     if details not in ('0', '1'):
         raise ValueError('FDTCC_MEASUREMENTS must be 0 or 1')
     wanted, folders = validate(job)
-    store = Waveforms(Path(job['paths'][2]), folders, wanted, job['mode'], job['delta'])
+    store = Waveforms(Path(job['paths'][2]), folders, wanted, job['mode'], job['delta'], library)
     library.fdtcc_configure.argtypes = [ct.c_size_t, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
                                         ct.c_size_t, ct.c_double, ct.c_double, ct.c_double, ct.c_int]
     library.fdtcc_configure.restype = ct.c_size_t
@@ -172,67 +183,29 @@ def worker(case, args):
     kernel_bytes = library.fdtcc_configure(
         budget * 1048576, job['events'], job['stations'], job['pairs'],
         job['table_rows'], job['picks'], job['delta'], w[0] + w[1], w[3] + w[4], int(details))
-    memory = dict(indexed_worker_peak_bytes=peak_bytes(), estimated_kernel_bytes=kernel_bytes,
-                  window_budget_bytes=budget * 1048576, record_index_payload_bytes=store.index_bytes,
-                  record_cache_limit_bytes=CACHE_BYTES if store.records else 0)
-    estimate = memory['indexed_worker_peak_bytes'] + kernel_bytes + memory['record_cache_limit_bytes']
-    memory['estimated_worker_peak_bytes'] = estimate
-    print(f'Estimated worker memory including index and window batches: {estimate / 1048576:.1f} MiB',
-          flush=True)
-
     for alias, index in [('stations', 0), ('table', 1), ('event.sel', 3), ('dt.ct', 4), ('phase.dat', 5)]:
         (case / alias).symlink_to(job['paths'][index])
     os.chdir(case)
-    errors = []
-    library.fdtcc_alloc_samples.argtypes = [ct.c_int]
-    library.fdtcc_alloc_samples.restype = ct.c_void_p
-    reader_type = ct.CFUNCTYPE(ct.c_void_p, ct.c_char_p, ct.c_double, ct.c_double,
-                               ct.POINTER(ct.c_float), ct.POINTER(ct.c_int))
-
-    @reader_type
-    def reader(name, begin, end, delta_pointer, count_pointer):
-        if errors:
-            return None
-        try:
-            result = store.cut(name.decode(), begin, end)
-            if result is None:
-                return None
-            data, interval = result
-            address = library.fdtcc_alloc_samples(len(data))
-            if not address:
-                raise MemoryError('Allocating an analysis window')
-            ct.memmove(address, data.ctypes.data, data.nbytes)
-            delta_pointer[0] = interval
-            count_pointer[0] = len(data)
-            return address
-        except Exception as exc:
-            errors.append(str(exc))
-            return None
-
-    library.fdtcc_set_reader.argtypes = [reader_type]
-    library.fdtcc_set_reader.restype = None
-    library.fdtcc_set_reader(reader)
     library.fdtcc_main.argtypes = [ct.c_int, ct.POINTER(ct.c_char_p)]
     library.fdtcc_main.restype = ct.c_int
     command = ['FDTCC', *job['flags'], 'stations', 'table', 'waves', 'event.sel', 'dt.ct', 'phase.dat']
     encoded = [s.encode() for s in command]
     argv = (ct.c_char_p * (len(command) + 1))(*encoded, None)
-    status = library.fdtcc_main(len(command), argv)
-    if errors:
-        raise ValueError(errors[0])
+    with native_windows(library, store):
+        memory = dict(indexed_worker_peak_bytes=peak_bytes(), estimated_kernel_bytes=kernel_bytes,
+                      window_budget_bytes=budget * 1048576, record_index_payload_bytes=store.index_bytes,
+                      record_cache_limit_bytes=CACHE_BYTES if store.records else 0)
+        estimate = memory['indexed_worker_peak_bytes'] + kernel_bytes + memory['record_cache_limit_bytes']
+        memory['estimated_worker_peak_bytes'] = estimate
+        print(f'Estimated worker memory including index and window batches: {estimate / 1048576:.1f} MiB',
+              flush=True)
+
+        status = library.fdtcc_main(len(command), argv)
     if status:
         return status
-
-    measurements = 0
-    for _, fields in lines('dt.cc'):
-        if fields[0] == '#':
-            continue
-        if len(fields) != 4 or fields[-1] not in ('P', 'S'):
-            raise ValueError('Invalid kernel output')
-        _, cc = finite(fields[1:3], 'kernel output')
-        if not 0 < cc <= 1.000001:
-            raise ValueError('Invalid correlation in kernel output')
-        measurements += 1
+    library.fdtcc_measurement_count.argtypes = []
+    library.fdtcc_measurement_count.restype = ct.c_longlong
+    measurements = library.fdtcc_measurement_count()
     sac_count = sum(fmt == 'SAC' for fmt in store.formats.values())
     input_format = 'MiniSEED 2'
     if sac_count:
@@ -241,7 +214,7 @@ def worker(case, args):
     report = dict(input_format=input_format, sac_files_read=sac_count, sac_files_written=0,
                   waveform_files=sorted(store.formats), waveform_window_reads=store.windows,
                   unavailable_windows=sum(store.missing.values()), window_rejections=store.missing,
-                  sac_timing=store.clocks, miniseed_records_indexed=store.records,
+                  waveform_reader='native', sac_timing=store.clocks, miniseed_records_indexed=store.records,
                   miniseed_records_decoded=store.cache.decodes, record_cache_hits=store.cache.hits,
                   phase_measurements=measurements, memory=memory,
                   flags=job['flags'], sample_interval_seconds=job['delta'])
@@ -313,7 +286,7 @@ def main(args=None):
     except ImportError as exc:
         print(f'FDTCC requires an ObsPy Python environment: {exc}', file=sys.stderr)
         return 1
-    except (OSError, ValueError, MemoryError) as exc:
+    except (OSError, ValueError, MemoryError, RuntimeError) as exc:
         print(f'FDTCC: {exc}', file=sys.stderr)
         return 1
 

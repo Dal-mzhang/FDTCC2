@@ -1,4 +1,5 @@
 #include "waveform.h"
+#include "windows.h"
 #include <math.h>
 #include <string.h>
 static WaveReader waveform_reader = NULL;
@@ -11,7 +12,11 @@ float *fdtcc_alloc_samples(int count)
 float *read_waveform(const char *path, WaveHeader *header, double begin, double end)
 {
     memset(header, 0, sizeof(*header));
-    if (!waveform_reader || !isfinite(begin) || !isfinite(end) || end <= begin)
+    if (!isfinite(begin) || !isfinite(end) || end <= begin)
+        return NULL;
+    if (native_windows_active())
+        return native_window(path, header, begin, end);
+    if (!waveform_reader)
         return NULL;
     return waveform_reader(path, begin, end, &header->delta, &header->npts);
 }

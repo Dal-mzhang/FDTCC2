@@ -6,7 +6,9 @@ Developed by **Miao Zhang, with assistance from Codex**. The original FDTCC impl
 
 ### Changed
 
-- Detect binary SAC and MiniSEED 2 automatically, including mixed folders with one format per channel. ObsPy passes waveform windows to the C kernel in memory.
+- Detect binary SAC and MiniSEED 2 automatically, including mixed folders with one format per channel. Pass the validated index to C once so OpenMP threads can load windows directly in parallel.
+- Scan MiniSEED headers in C with ObsPy's bundled libmseed. Decode uniform numeric payloads directly and use libmseed for compressed and heterogeneous records. Validate SAC in bounded blocks.
+- Evaluate independent correlation lags together without reordering a lag's sum. Validate and format measurements in bounded parallel blocks, preserving output order and eliminating the second pass through `dt.cc`.
 - Read SAC windows by byte offset and MiniSEED records through a RAM index and bounded cache. Process consecutive event pairs in batches controlled by `FDTCC_WINDOW_MIB`. Remove intermediate arrival files and stream the two final outputs.
 - Handle legacy daily SAC files with missing UTC fields and use consistent timing for recordings shared via individual file links or directory links.
 - Report estimated and measured worker memory, record reads, rejected windows and rejection reasons for P and S. Include components and event SNRs in `dt.cc.json` by default. Set `FDTCC_MEASUREMENTS=0` for a compact summary. Preserve the standard `dt.cc` layout.
@@ -28,7 +30,7 @@ The [detailed comparison in the README](README.md#detailed-changes-from-the-orig
 
 ### Validation
 
-- All 106 release checks and 158 component cases per format passed on macOS arm64 with both the optimized build and the C kernel built with AddressSanitizer and UndefinedBehaviorSanitizer. See [release checks](RELEASE_CHECKS.txt) for memory measurements and stress tests.
+- The native reader suite covers 110 release checks and 158 component cases per format on macOS arm64. See [release checks](RELEASE_CHECKS.txt) for the timings, build details and limits of the comparison.
 - Earlier validation of the MiniSEED revision included 540 synthetic native C-kernel cases under AddressSanitizer and UndefinedBehaviorSanitizer with leak detection disabled.
 - Both demo modes reproduce the bundled reference `dt.cc` byte for byte.
 - A previous full-day smoke test read 24 unmodified FDSN MiniSEED files.

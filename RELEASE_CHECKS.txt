@@ -1,3 +1,78 @@
+FDTCC2 native waveform reader and correlation checks, 2026-12-16
+
+macOS 14.3 arm64, Apple Clang 15 -O2, Homebrew OpenMP, SAC DSP,
+Python 3.12.11, ObsPy 1.4.2, NumPy 1.26.4 and setuptools 80.10.2.
+
+PASS 110/110  python3 tests/test_release.py
+PASS 158/158  python3 tests/s_components.py --format sac
+PASS 158/158  python3 tests/s_components.py --format mseed
+
+All 426 checks passed in the normal build and in a separate build with
+AddressSanitizer and UndefinedBehaviorSanitizer. Leak checks were disabled.
+
+The native reader test includes 185 exact window comparisons and three
+rejections of files truncated after indexing. Samples cover SAC in both
+byte orders, INT16/32, FLOAT32/64 and STEIM1/2, encoding and byte order
+changes inside a file, record boundaries, cache eviction and re-reading.
+The suite also verifies legacy SAC clocks, gap and overlap handling,
+time precision, rejected inputs, output rollback and ordered batching.
+
+Comparison of the native release, FDTCC2 b3d9899 and MinLiu19/FDTCC
+86b4992. Each row uses the median of three elapsed times in seconds.
+All builds used the same compiler and optimization setting. The clock
+includes process startup, reading and validation, calculation and writing.
+Input construction and external verification are excluded.
+
+Four OpenMP threads, default filters and thresholds, 100 Hz, 3 stations
+with 9 traces. The original demos list 49 stations. The synthetic cases
+place copies of the two demo cuts at 72 s intervals with zeros in between.
+The full-day MiniSEED 2 files use FLOAT32 records of 4096 bytes.
+
+                          Original   Previous FDTCC2     Native FDTCC2
+Workload                      SAC      SAC    MSEED      SAC    MSEED
+Event demo, 1 pair          0.091    0.182    0.180    0.072    0.170
+Daily excerpt, 1 pair       0.091    0.178    0.180    0.072    0.170
+Full day, 1 pair            0.091    0.221    0.612    0.102    0.232
+120 cuts, 1,200 pairs       0.117    0.411    0.405    0.154    0.279
+1,200 events, 600 pairs     0.193    0.815    1.401    0.193    0.325
+1,200 events, 30,000 pairs  0.553    1.541    2.118    0.367    0.498
+
+For 30,000 distributed pairs, mixed inputs took 0.489 s. All FDTCC2
+formats reproduced the previous 150,000 measurements byte for byte.
+Min Liu's version accepted 120,000 measurements with its different SNR
+filtering and also differed in some late-day differential times.
+
+An equal-output control reused two fixed waveform locations with 1,200
+unique IDs and an SNR threshold of -1. All 150,000 rows matched exactly.
+The original took 0.573 s, native SAC 0.367 s and MiniSEED 0.490 s.
+This high-reuse case is separate from the distributed timings above.
+
+Three independent memory runs per build, distributed 30,000-pair case.
+Median worker peak RSS in MiB, excluding the separate Python launcher
+
+                          Original   Previous FDTCC2     Native FDTCC2
+                              SAC      SAC    MSEED      SAC    MSEED
+Worker or executable       235.30    70.70    80.36    41.17    85.83
+Python launcher                 -    13.52    13.42    13.52    13.48
+
+Using FDTCC_WINDOW_MIB=4 gave 7 batches and median worker peaks of 28.47
+MiB on SAC and 70.25 MiB on MiniSEED in the timing runs. Elapsed times
+were 0.388 and 0.518 s. The arrival budget is one part of total memory.
+
+PASS 228 timings plus 15 memory runs across 20 scenarios. All 2,250
+waveform input hashes stayed unchanged. FDTCC2 left only dt.cc and
+dt.cc.json in each output folder, without any waveform copies, scratch
+arrival files, persistent indexes or disk caches. Detailed JSON can be
+disabled with FDTCC_MEASUREMENTS=0 while retaining the summary.
+PASS 153 shuffled pairs with varied observed and theoretical arrivals in
+both layouts, filter on/off, SAC, MiniSEED and mixed input. The previous
+dt.cc was reproduced in all 12 comparisons including 14 forced batches.
+
+These are local synthetic workloads and original demo recordings. The
+historical 24-station field dataset and Linux were not tested in this run.
+
+Earlier validation follows.
+
 FDTCC2 low-memory SAC and MiniSEED 2 checks, 2026-12-15
 
 Tested on macOS 14.3 arm64 with Python 3.12.11. A clean installation from

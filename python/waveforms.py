@@ -4,18 +4,13 @@ from bisect import bisect_right
 from collections import Counter, defaultdict, OrderedDict
 import ctypes as ct
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 import math
 import os
+import struct
 from pathlib import Path
+import sys
 import threading
-
-import numpy as np
-from obspy import UTCDateTime
-from obspy.io.mseed.core import _is_mseed
-from obspy.io.mseed.headers import (clibmseed, HPTMODULUS, MS_ENDOFFILE,
-                                    MS_NOERROR, MSFileParam, MSRecord)
-from obspy.io.sac import SACTrace
-from obspy.io.sac.core import _is_sac
 
 CACHE_BYTES = 8 * 1024 * 1024
 CHECK_SAMPLES = 65536
@@ -23,6 +18,7 @@ SAC_HEADER_BYTES = 632
 
 
 def check_samples(data, path):
+    import numpy as np
     if not np.isfinite(data).all():
         raise ValueError(f'Nonfinite or float32-overflow samples in {path}')
 
@@ -30,6 +26,53 @@ def check_samples(data, path):
 def check_rate(rate, delta, path):
     if not math.isfinite(rate) or rate <= 0 or abs(1 / rate - delta) > 1e-5 * delta:
         raise ValueError(f'Incompatible sample interval for {path}. Resample explicitly before FDTCC')
+
+
+class SacHeader:
+    """Read just the time-series fields of the fixed, 632-byte SAC header."""
+    def __init__(self, raw, endian):
+        # SAC starts with 70 floating-point words, 40 integers and 24
+        # eight-byte text slots. O and B are signed offsets in seconds.
+        values = struct.unpack_from(endian + '8f', raw)
+        ints = struct.unpack_from(endian + '40i', raw, 280)
+        self.delta = values[0]
+        self.b = None if values[5] == -12345 else values[5]
+        self.o = None if values[7] == -12345 else values[7]
+        self.clock = ints[:6]
+        self.npts = ints[9]
+        self.dtype = endian + 'f4'
+        if ints[15] != 1 or ints[35] != 1 or self.npts <= 0:
+            raise ValueError('Expected a nonempty, evenly sampled SAC time series')
+        if any(x not in (-12345, 0, 1) for x in ints[36:39]):
+            raise ValueError('Invalid SAC logical field')
+        if not math.isfinite(self.delta) or self.delta <= 0:
+            raise ValueError('Invalid SAC DELTA')
+
+        def code(index):
+            start = 440 + 8 * index
+            val = raw[start:start + 8].split(b'\0', 1)[0].strip()
+            return None if val in (b'', b'-12345') else val.decode('ascii')
+
+        self.kstnm, self.khole = code(0), code(3)
+        self.kcmpnm, self.knetwk = code(20), code(21)
+
+    @classmethod
+    def probe(cls, source):
+        raw = source.read(SAC_HEADER_BYTES)
+        if len(raw) == SAC_HEADER_BYTES:
+            # In MiniSEED the bytes at the SAC version offset can be
+            # arbitrary integer samples. Check its sequence field first.
+            sequence = raw[:6].replace(b'\x00', b' ').strip()
+            if raw[6] in b'DRQMVTSA ' and (not sequence or sequence.isdigit()):
+                return None
+            for endian in ('<', '>'):
+                version = struct.unpack_from(endian + 'i', raw, 304)[0]
+                if 1 <= version <= 20:
+                    header = cls(raw, endian)
+                    if os.fstat(source.fileno()).st_size != SAC_HEADER_BYTES + 4 * header.npts:
+                        raise ValueError('Unexpected SAC file size')
+                    return header
+        return None
 
 
 def sac_id(header, path):
@@ -54,15 +97,22 @@ def sac_start(header, reference, event_cut, shared):
     if origin is not None and not math.isfinite(origin):
         raise ValueError('Invalid SAC origin marker O')
     if event_cut and not shared and origin is not None:
-        return reference.ns + round((header.b - origin) * 1e9), 'event_relative'
-    fields = (header.nzyear, header.nzjday, header.nzhour, header.nzmin,
-              header.nzsec, header.nzmsec)
-    if all(field is None for field in fields) and origin is not None:
-        midnight = UTCDateTime(reference.date)
-        return midnight.ns + round((header.b - origin) * 1e9), 'midnight_relative'
-    if any(field is None for field in fields):
+        return reference + round((header.b - origin) * 1e9), 'event_relative'
+    if all(field == -12345 for field in header.clock) and origin is not None:
+        midnight = reference - reference % 86_400_000_000_000
+        return midnight + round((header.b - origin) * 1e9), 'midnight_relative'
+    if -12345 in header.clock:
         raise ValueError('Incomplete SAC reference clock. Supply UTC or legacy B and O')
-    return header.reftime.ns + round(header.b * 1e9), 'utc'
+    year, doy, hour, minute, second, millis = header.clock
+    if 0 <= year <= 99:
+        year += 1900
+    day = date(year, 1, 1) + timedelta(days=doy - 1)
+    if day.year != year:
+        raise ValueError('Invalid SAC Julian day')
+    stamp = datetime(year, day.month, day.day, hour, minute, second, millis * 1000)
+    elapsed = stamp - datetime(1970, 1, 1)
+    base_ns = (elapsed.days * 86400 + elapsed.seconds) * 10**9 + millis * 10**6
+    return base_ns + round(header.b * 1e9), 'utc'
 
 
 @dataclass
@@ -74,6 +124,7 @@ class SacFile:
     dtype: str
 
     def samples(self, first, count, cache):
+        import numpy as np
         with self.path.open('rb') as source:
             source.seek(SAC_HEADER_BYTES + 4 * first)
             data = np.fromfile(source, dtype=self.dtype, count=count)
@@ -82,22 +133,18 @@ class SacFile:
         return data.astype(np.float32, copy=False)
 
 
-def sac_file(path, header, start_ns, delta):
-    if header.iftype != 'itime' or not header.leven or not header.npts or header.npts < 0:
-        raise ValueError(f'Expected nonempty, evenly sampled SAC time series in {path}')
-    if not header.delta or header.delta <= 0:
-        raise ValueError(f'Invalid SAC DELTA in {path}')
+def sac_file(path, source, header, start_ns, delta, library):
     # Avoid accumulating a float32 rounding error over a full day.
-    rate = 1 / (delta if header.delta == np.float32(delta) else header.delta)
+    rate = 1 / (delta if header.delta == ct.c_float(delta).value else header.delta)
     check_rate(rate, delta, path)
-    dtype = '<f4' if header.byteorder == 'little' else '>f4'
-    # Preserve archive-wide rejection of NaN/Inf without retaining whole traces.
-    with path.open('rb') as source:
-        source.seek(SAC_HEADER_BYTES)
-        for start in range(0, header.npts, CHECK_SAMPLES):
-            data = np.fromfile(source, dtype=dtype, count=min(CHECK_SAMPLES, header.npts - start))
-            check_samples(data, path)
-    return SacFile(path, start_ns, rate, header.npts, dtype)
+    check = library.fdtcc_check_sac
+    check.argtypes = [ct.c_int, ct.c_size_t, ct.c_int]
+    check.restype = ct.c_int
+    swap = (sys.byteorder == 'big') != header.dtype.startswith('>')
+    status = check(source.fileno(), header.npts, swap)
+    if status != 1:
+        raise ValueError('Nonfinite SAC samples' if status == 0 else 'Truncated SAC data')
+    return SacFile(path, start_ns, rate, header.npts, header.dtype)
 
 
 class RecordCache:
@@ -129,6 +176,8 @@ class RecordCache:
 
 
 def decode_record(path, offset, size, count):
+    import numpy as np
+    from obspy.io.mseed.headers import clibmseed, MS_NOERROR, MSRecord
     with path.open('rb') as source:
         source.seek(offset)
         payload = np.fromfile(source, dtype=np.int8, count=size)
@@ -160,20 +209,13 @@ class RecordRun:
         self.start_ns = start_ns
         self.rate = rate
         self.size = size
+        self.encoding, self.byteorder, self.data_offset = -1, 0, 0
         self.offsets = array('Q')
         self.ends = array('Q')
         self.count = 0
 
-    def continues(self, start_ns, rate, size):
-        distance = (start_ns - self.start_ns) * self.rate / 1e9
-        return self.size == size and self.rate == rate and abs(distance - self.count) <= .01
-
-    def append(self, position, npts):
-        self.count += npts
-        self.offsets.append(position)
-        self.ends.append(self.count)
-
     def samples(self, first, count, cache):
+        import numpy as np
         result = np.empty(count, dtype=np.float32)
         i = bisect_right(self.ends, first)
         stop = first + count
@@ -189,65 +231,13 @@ class RecordRun:
         return result
 
 
-def check_float_record(rec, path):
-    # FLOAT32/64 payloads can be checked directly. Integer and STEIM samples
-    # are finite by construction and need no decompression during indexing.
-    width = 4 if rec.encoding == 4 else 8
-    offset = rec.fsdh.contents.data_offset
-    if offset + width * rec.samplecnt > rec.reclen:
-        raise ValueError(f'Truncated floating point record in {path}')
-    dtype = ('>' if rec.byteorder else '<') + f'f{width}'
-    data = np.frombuffer(ct.string_at(rec.record, rec.reclen), dtype=dtype,
-                         count=rec.samplecnt, offset=offset)
-    if width == 8:
-        with np.errstate(over='ignore', invalid='ignore'):
-            data = data.astype(np.float32)
-    check_samples(data, path)
-
-
-def mseed_runs(path, wanted, delta):
-    """Use ObsPy's bundled libmseed reader in header-only mode, one record at a time."""
-    handle = ct.POINTER(MSFileParam)()
-    record = ct.POINTER(MSRecord)()
-    position = ct.c_longlong()
-    expected = 0
-    runs = defaultdict(list)
-    filename = os.fsencode(path)
-    read_record = clibmseed.ms_readmsr_r
-    previous = None
-    selected = False
-    try:
-        while True:
-            status = read_record(ct.byref(handle), ct.byref(record), filename,
-                                 -1, ct.byref(position), None, 0, 0, 0)
-            if status == MS_ENDOFFILE:
-                break
-            if status != MS_NOERROR or position.value != expected:
-                raise ValueError(f'Invalid MiniSEED record at byte {expected}')
-            rec = record.contents
-            expected += rec.reclen
-            if not rec.samplecnt:
-                continue
-            raw_id = rec.network, rec.station, rec.location, rec.channel
-            if raw_id != previous:
-                previous = raw_id
-                ident = tuple(field.decode('ascii').strip() for field in raw_id)
-                selected = channel_name(ident) in wanted
-            if not selected:
-                continue
-            check_rate(rec.samprate, delta, path)
-            if rec.encoding in (4, 5):
-                check_float_record(rec, path)
-            start = rec.starttime * (10**9 // HPTMODULUS)
-            parts = runs[ident]
-            if not parts or not parts[-1].continues(start, rec.samprate, rec.reclen):
-                parts.append(RecordRun(path, start, rec.samprate, rec.reclen))
-            parts[-1].append(position.value, rec.samplecnt)
-    finally:
-        read_record(ct.byref(handle), ct.byref(record), None, -1, None, None, 0, 0, 0)
-    if expected != path.stat().st_size:
-        raise ValueError(f'Incomplete MiniSEED record in {path} at byte {expected}')
-    return runs
+def mseed_runs(path, wanted, delta, library=None):
+    """Build the compact, per-channel sample and offset index in native code."""
+    from mseed_index import scan
+    if library is None:
+        suffix = 'dylib' if sys.platform == 'darwin' else 'so'
+        library = ct.CDLL(str(Path(__file__).resolve().parents[1] / f'bin/libfdtcc.{suffix}'))
+    return scan(library, path, wanted, delta, RecordRun)
 
 
 def channel_name(ident):
@@ -274,6 +264,7 @@ class Channel:
             for i in range(0, overlap, CHECK_SAMPLES):
                 n = min(CHECK_SAMPLES, overlap - i)
                 existing, _ = self.window(offset + i, n, cache)
+                import numpy as np
                 if not np.array_equal(existing, part.samples(i, n, cache)):
                     raise ValueError(f'Conflicting overlapping samples in {name}')
             if overlap < part.count:
@@ -288,6 +279,7 @@ class Channel:
         end, origin, part = self.spans[i]
         if stop <= end:
             return part.samples(first - origin, count, cache), None
+        import numpy as np
         result = np.empty(count, dtype=np.float32)
         cursor = first
         while cursor < stop:
@@ -302,7 +294,10 @@ class Channel:
 
 
 class Waveforms:
-    def __init__(self, waves, folders, wanted, mode, delta):
+    def __init__(self, waves, folders, wanted, mode, delta, library=None):
+        if library is None:
+            suffix = 'dylib' if sys.platform == 'darwin' else 'so'
+            library = ct.CDLL(str(Path(__file__).resolve().parents[1] / f'bin/libfdtcc.{suffix}'))
         self.cache = RecordCache()
         self.missing = Counter()
         self.windows = 0
@@ -315,8 +310,12 @@ class Waveforms:
         # Group by physical file across both directory links and individual links.
         sources = defaultdict(list)
         for folder, time in folders.items():
-            reference = UTCDateTime(time)
-            self.folders[folder] = (reference.ns, {})
+            if isinstance(time, int):
+                reference = time
+            else:
+                from obspy import UTCDateTime
+                reference = UTCDateTime(time).ns
+            self.folders[folder] = (reference, {})
             directory = waves / folder
             if not directory.is_dir():
                 continue
@@ -333,24 +332,26 @@ class Waveforms:
             path = aliases[0][1].resolve()
             shared = len({folder for folder, _, _ in aliases}) > 1
             try:
-                if _is_mseed(str(path)):
+                with path.open('rb', buffering=0) as source:
+                    header = SacHeader.probe(source)
+                    if header is not None:
+                        fmt = 'SAC'
+                        ident = sac_id(header, aliases[0][1])
+                        if channel_name(ident) not in wanted:
+                            continue
+                        start, clock = sac_start(header, aliases[0][2], mode == 1, shared)
+                        self.clocks[clock] += 1
+                        runs = {ident: [sac_file(path, source, header, start, delta, library)]}
+                if header is None:
+                    from obspy.io.mseed.core import _is_mseed
+                    if not _is_mseed(str(path)):
+                        raise ValueError('Expected binary SAC or MiniSEED 2')
                     fmt = 'MSEED'
-                    runs = mseed_runs(path, wanted, delta)
+                    runs = mseed_runs(path, wanted, delta, library)
                     for parts in runs.values():
                         for part in parts:
                             self.records += len(part.ends)
                             self.index_bytes += len(part.ends) * 16
-                elif _is_sac(str(path)):
-                    fmt = 'SAC'
-                    header = SACTrace.read(str(path), headonly=True, checksize=True)
-                    ident = sac_id(header, aliases[0][1])
-                    if channel_name(ident) not in wanted:
-                        continue
-                    start, clock = sac_start(header, aliases[0][2], mode == 1, shared)
-                    self.clocks[clock] += 1
-                    runs = {ident: [sac_file(path, header, start, delta)]}
-                else:
-                    raise ValueError('Expected binary SAC or MiniSEED 2')
             except Exception as exc:
                 raise ValueError(f'Cannot read {path}: {exc}') from exc
             for ident, parts in runs.items():

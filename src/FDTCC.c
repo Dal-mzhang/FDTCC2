@@ -243,6 +243,22 @@ typedef struct {
     float dt;
 } Measurement;
 
+/* At most MAX_STATIONS station-pairs per block. Each thread formats its
+   own text before entering the ordered section, even for large catalogs. */
+typedef struct {
+    long counts[2][REASONS];
+    size_t cc_len, report_len;
+    char cc[MAX_STATIONS * (32 + 2 * 80) + 1];
+    char report[2 * MAX_STATIONS * 192 + 1];
+} OutputBlock;
+
+static long long measurement_count;
+
+long long fdtcc_measurement_count(void)
+{
+    return measurement_count;
+}
+
 static size_t bytes_per_event(int stations, double interval, double p_width, double s_width)
 {
     size_t p_samples = (size_t)ceil((p_width + 2) / interval) + 1;
@@ -273,7 +289,7 @@ size_t fdtcc_configure(size_t budget, int events, int stations, int pairs,
                     + pairs * sizeof(PAIR) + stations * sizeof(STATION)
                     + table_rows * sizeof(TTT) + (2 * picks + 16 * events) * sizeof(PHASE);
     size_t scratch = (size_t)omp_get_max_threads() *
-        (2 * MAX_STATIONS * sizeof(Measurement) + sizeof(float) *
+        (sizeof(OutputBlock) + sizeof(float) *
          (size_t)ceil((fmax(p_width, s_width) + 2) / interval));
     return slots * per_event + metadata + scratch;
 }
@@ -320,6 +336,49 @@ static void load_component(Arrival *arrival, int event, int station, int compone
 static int shared_horizontal(const Arrival *a, const Arrival *b)
 {
     return (a->wave[EAST] && b->wave[EAST]) || (a->wave[NORTH] && b->wave[NORTH]);
+}
+
+/* Accumulate independent lags side by side so SIMD needs no reassociation
+   of a dot product. For negative lags the right trace is the shifted one.
+   The common prefix is safe to read across all lanes, even for a partial
+   final group. Each lag then consumes its own remaining samples in order. */
+enum { LAG_GROUP = 16 };
+
+static inline void lag_sums(const float *shifted, const float *fixed, int length,
+                            int lanes, double norm, double *sums)
+{
+    double dot[LAG_GROUP] = {0};
+    int common = length - (LAG_GROUP - 1);
+    if (common < 0 || lanes == 1)
+        common = 0;
+#if (defined(__clang__) && __clang_major__ >= 8) || (defined(__GNUC__) && __GNUC__ >= 9)
+    /* Two adjacent lags per vector. memcpy permits unaligned loads from
+       the existing float arrays without violating C aliasing rules. */
+    typedef float FloatPair __attribute__((vector_size(8)));
+    typedef double DoublePair __attribute__((vector_size(16)));
+    DoublePair acc[LAG_GROUP / 2] = {0};
+    for (int t = 0; t < common; ++t) {
+        double sample = fixed[t];
+        for (int k = 0; k < LAG_GROUP / 2; ++k) {
+            FloatPair values;
+            memcpy(&values, shifted + t + 2 * k, sizeof values);
+            acc[k] += __builtin_convertvector(values, DoublePair) * sample;
+        }
+    }
+    memcpy(dot, acc, sizeof acc);
+#else
+    for (int t = 0; t < common; ++t) {
+        double sample = fixed[t];
+        #pragma omp simd
+        for (int k = 0; k < LAG_GROUP; ++k)
+            dot[k] += (double)shifted[t + k] * sample;
+    }
+#endif
+    for (int k = 0; k < lanes; ++k) {
+        for (int t = common; t < length - k; ++t)
+            dot[k] += (double)shifted[t + k] * fixed[t];
+        sums[k] += dot[k] / norm;
+    }
 }
 
 /* Both phases use full-window normalization and a signed dot product at
@@ -394,21 +453,25 @@ static Measurement measure(const Arrival *a, const Arrival *b, int phase_s)
         norm[c] = sqrt(aa) * sqrt(bb);
     }
     float best_shift = 0;
-    for (int lag = -limit; lag <= limit; ++lag) {
-        int start = lag < 0 ? -lag : 0;
-        int end = lag > 0 ? last - lag : last;
-        double sum = 0;
+    for (int lag = -limit; lag <= limit; ) {
+        int lanes = lag < 0 ? -lag : limit - lag + 1;
+        if (lanes > LAG_GROUP) lanes = LAG_GROUP;
+        int offset = lag < 0 ? -lag - lanes + 1 : lag;
+        double sums[LAG_GROUP] = {0};
         for (int c = 0; c < count; ++c) {
-            double dot = 0;
-            for (int t = start; t <= end; ++t)
-                dot += (double)left[c][t + lag] * right[c][t];
-            sum += dot / norm[c];
+            const float *shifted = lag < 0 ? right[c] : left[c];
+            const float *fixed = lag < 0 ? left[c] : right[c];
+            lag_sums(shifted + offset, fixed, last + 1 - offset, lanes, norm[c], sums);
         }
-        double cc = fabs(sum / count);
-        if (cc > result.cc) {
-            result.cc = cc;
-            best_shift = (lag + limit) * delta - limit * delta;
+        /* Compare in ascending signed lag order to preserve ties. */
+        for (int k = 0; k < lanes; ++k) {
+            double cc = fabs(sums[lag < 0 ? lanes - 1 - k : k] / count);
+            if (cc > result.cc) {
+                result.cc = cc;
+                best_shift = (lag + k + limit) * delta - limit * delta;
+            }
         }
+        lag += lanes;
     }
     result.dt = (phase_s ? a->s - b->s : a->p - b->p) + best_shift;
     if (fabs(result.dt) > thre_shift)
@@ -423,32 +486,89 @@ static Measurement measure(const Arrival *a, const Arrival *b, int phase_s)
 typedef struct {
     FILE *cc, *report;
     long counts[2][REASONS];
+    int failed;
 } Output;
 
-static void write_pair(Output *output, const PAIR *pair, const Measurement *results)
+static int valid_measurement(const Measurement *row)
 {
-    fprintf(output->cc, "#\t%d\t%d\t0\n", pair->event1, pair->event2);
-    for (int j = 0; j < 2 * ns; ++j) {
-        const Measurement *row = &results[j];
-        int phase = j % 2;
-        if (row->decision != ACCEPTED) {
-            output->counts[phase][row->decision]++;
-            continue;
-        }
-        const char *station = ST[j / 2].sta;
-        char label = "PS"[phase];
-        fprintf(output->cc, "%5s %10.4f %10.2lf %3c\n", station, row->dt, row->cc, label);
-        if (!report_measurements)
-            continue;
-        if (output->counts[0][ACCEPTED] || output->counts[1][ACCEPTED])
-            fputs(",\n", output->report);
-        output->counts[phase][ACCEPTED]++;
-        /* Station codes are restricted to letters, digits and underscores. */
-        fprintf(output->report,
-                "{\"event1\":%d,\"event2\":%d,\"station\":\"%s\",\"phase\":\"%c\","
-                "\"components\":\"%s\",\"snr1\":%.10g,\"snr2\":%.10g}",
-                pair->event1, pair->event2, station, label, row->components, row->snr1, row->snr2);
+    if (!isfinite(row->dt) || !isfinite(row->cc) ||
+        !isfinite(row->snr1) || !isfinite(row->snr2))
+        return 0;
+    /* Match validation of the printed coefficient. Only the boundaries
+       need rounding, e.g. a positive correlation may print as 0.00. */
+    if (row->cc < 0.01 || row->cc > 1.0) {
+        char text[32];
+        int n = snprintf(text, sizeof text, "%.2f", row->cc);
+        if (n < 0 || (size_t)n >= sizeof text) return 0;
+        double printed = strtod(text, NULL);
+        return printed > 0 && printed <= 1;
     }
+    return 1;
+}
+
+static int format_block(OutputBlock *block, const Arrival *arrivals, const int *slot,
+                        int first, int stop)
+{
+    memset(block->counts, 0, sizeof block->counts);
+    block->cc_len = block->report_len = 0;
+    for (int i = first; i < stop; ++i) {
+        const PAIR *pair = &PO[i];
+        const Arrival *a = arrivals + slot[pair->index[0]] * ns;
+        const Arrival *b = arrivals + slot[pair->index[1]] * ns;
+        size_t room = sizeof block->cc - block->cc_len;
+        int n = snprintf(block->cc + block->cc_len, room, "#\t%d\t%d\t0\n",
+                         pair->event1, pair->event2);
+        if (n < 0 || (size_t)n >= room) return 0;
+        block->cc_len += n;
+        for (int j = 0; j < 2 * ns; ++j) {
+            int phase = j % 2, station = j / 2;
+            Measurement row = measure(&a[station], &b[station], phase);
+            block->counts[phase][row.decision]++;
+            if (row.decision != ACCEPTED)
+                continue;
+            if (!valid_measurement(&row)) {
+                fprintf(stderr, "Invalid kernel output for pair %d %d at %s %c\n",
+                        pair->event1, pair->event2, ST[station].sta, "PS"[phase]);
+                return 0;
+            }
+            const char *name = ST[station].sta;
+            char label = "PS"[phase];
+            room = sizeof block->cc - block->cc_len;
+            n = snprintf(block->cc + block->cc_len, room, "%5s %10.4f %10.2lf %3c\n",
+                         name, row.dt, row.cc, label);
+            if (n < 0 || (size_t)n >= room) return 0;
+            block->cc_len += n;
+            if (!report_measurements)
+                continue;
+            /* Station codes are restricted to letters, digits and underscores. */
+            room = sizeof block->report - block->report_len;
+            n = snprintf(block->report + block->report_len, room,
+                    "%s{\"event1\":%d,\"event2\":%d,\"station\":\"%s\",\"phase\":\"%c\","
+                    "\"components\":\"%s\",\"snr1\":%.10g,\"snr2\":%.10g}",
+                    block->report_len ? ",\n" : "", pair->event1, pair->event2,
+                    name, label, row.components, row.snr1, row.snr2);
+            if (n < 0 || (size_t)n >= room) return 0;
+            block->report_len += n;
+        }
+    }
+    return 1;
+}
+
+static int write_block(Output *output, const OutputBlock *block)
+{
+    if (fwrite(block->cc, 1, block->cc_len, output->cc) != block->cc_len)
+        return 0;
+    if (block->report_len) {
+        if ((output->counts[0][ACCEPTED] || output->counts[1][ACCEPTED]) &&
+            fputs(",\n", output->report) == EOF)
+            return 0;
+        if (fwrite(block->report, 1, block->report_len, output->report) != block->report_len)
+            return 0;
+    }
+    for (int phase = 0; phase < 2; ++phase)
+        for (int i = 0; i < REASONS; ++i)
+            output->counts[phase][i] += block->counts[phase][i];
+    return 1;
 }
 
 static void process_batch(Output *output, Arrival *arrivals, const int *events,
@@ -476,18 +596,25 @@ static void process_batch(Output *output, Arrival *arrivals, const int *events,
         if (arrivals[i].need_z)
             load_component(&arrivals[i], events[i / ns], i % ns, S_Z, event_cut, low, high);
     }
-    /* Keep one pair per thread and preserve the original dt.ct order. */
-    #pragma omp parallel for ordered schedule(static, 1)
-    for (int i = first; i < stop; ++i) {
-        const Arrival *a = arrivals + slot[PO[i].index[0]] * ns;
-        const Arrival *b = arrivals + slot[PO[i].index[1]] * ns;
-        Measurement results[2 * MAX_STATIONS];
-        for (int j = 0; j < ns; ++j) {
-            results[2 * j] = measure(&a[j], &b[j], 0);
-            results[2 * j + 1] = measure(&a[j], &b[j], 1);
+    /* Small batches still distribute pairs among threads. Only the final
+       writes and reduction of counters need to follow dt.ct order. */
+    int block_size = (stop - first) / omp_get_max_threads() / 4;
+    if (block_size < 1) block_size = 1;
+    if (block_size > MAX_STATIONS / ns) block_size = MAX_STATIONS / ns;
+    #pragma omp parallel
+    {
+        OutputBlock *block = malloc(sizeof *block);
+        #pragma omp for ordered schedule(dynamic, 1)
+        for (int i = first; i < stop; i += block_size) {
+            int end = i + block_size < stop ? i + block_size : stop;
+            int ready = block && format_block(block, arrivals, slot, i, end);
+            #pragma omp ordered
+            {
+                if (!ready || (!output->failed && !write_block(output, block)))
+                    output->failed = 1;
+            }
         }
-        #pragma omp ordered
-        write_pair(output, &PO[i], results);
+        free(block);
     }
     for (int i = 0; i < size; ++i)
         for (int c = 0; c < COMPONENTS; ++c)
@@ -540,7 +667,7 @@ static int correlate_pairs(int event_cut, float low, float high)
             slot[events[i]] = -1;
         first = stop;
         ++batches;
-        if (ferror(output.cc) || ferror(output.report))
+        if (output.failed || ferror(output.cc) || ferror(output.report))
             goto done;
     }
     if (report_measurements)
@@ -562,11 +689,14 @@ done:
     free(slot);
     if (!success)
         fprintf(stderr, "Cannot complete FDTCC output\n");
+    else
+        measurement_count = output.counts[0][ACCEPTED] + output.counts[1][ACCEPTED];
     return success ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 int fdtcc_main(int argc, char** argv)
 {
+    measurement_count = 0;
     FILE *fp1;
     int i, error = 0;
     float low = -1, high = -1;

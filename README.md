@@ -1,6 +1,6 @@
 # FDTCC2
 
-FDTCC computes waveform cross-correlation differential times for earthquake relocation. It detects **binary SAC and MiniSEED 2** automatically. You can use either format or mix them in one run. ObsPy passes analysis windows to the C correlation kernel in memory.
+FDTCC computes waveform cross-correlation differential times for earthquake relocation. It detects **binary SAC and MiniSEED 2** automatically. You can use either format or mix them in one run. The native C reader loads the required windows directly from your recordings.
 
 ## Versions and authorship
 
@@ -58,7 +58,9 @@ This writes the standard `dt.cc` and a diagnostic report, `dt.cc.json`, in the w
 
 ## Memory and output size
 
-FDTCC2 checks SAC samples in small blocks and seeks directly to the required windows. For MiniSEED 2 it scans the records once to build an index in RAM, then decodes records as needed for analysis and overlap checks. The decoded record cache holds at most 8 MiB of samples or 2,048 records, whichever limit is reached first.
+FDTCC2 checks SAC samples in small blocks and seeks directly to the required windows. For MiniSEED 2, a C scanner uses the libmseed library bundled with ObsPy 1.4.2 to build an index in RAM. FDTCC2 decodes records as needed for analysis and overlap checks. The decoded record cache holds at most 8 MiB of samples or 2,048 records, whichever limit is reached first.
+
+Python passes the validated channel map to the kernel once. OpenMP threads use independent positional reads, filter arrivals and compute correlations. The output writer checks measurements and emits them in pair order. The JSON field `waveform_reader` reports `native`. After upgrading from an earlier build, run `make -B -C src` to rebuild the library. The existing command line and dependencies still apply.
 
 Event pairs are processed in input order. The default target for padded arrival windows is **128 MiB**. To use smaller batches and keep the JSON report compact, run
 
@@ -106,6 +108,6 @@ python3 tests/s_components.py
 python3 tests/s_components.py --format sac
 ```
 
-The release suite compares SAC, MiniSEED and mixed runs in both modes against the bundled reference output. It checks both SAC byte orders, legacy timing, links, known P/S lags, midnight timing at 50–1000 Hz, STEIM1/2, INT32 and FLOAT32/64 encodings, polarity, gaps and overlaps, cache eviction, forced batches, report settings, invalid inputs, output preservation and parallel runs. The component suite checks the same 158 combinations and quality-control cases for each format.
+The release suite compares SAC, MiniSEED and mixed runs in both modes against the bundled reference output. It checks both SAC byte orders, legacy timing, links, known P/S lags, midnight timing at 50–1000 Hz, STEIM1/2, INT16/32 and FLOAT32/64 encodings, polarity, gaps and overlaps, cache eviction, forced batches, report settings, invalid inputs, output preservation and parallel runs. It compares native reads with known samples, including changes of byte order or encoding within a file and truncation after indexing. The component suite checks the same 158 combinations and quality-control cases for each format.
 
 The dual-format validation environment is macOS arm64, Python 3.12.11, ObsPy 1.4.2 and NumPy 1.26.4. Linux build rules are provided, but this revision still needs a Linux build/test run before Linux release qualification. Windows builds and MiniSEED 3 are not supported by this package.

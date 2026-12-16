@@ -4,7 +4,7 @@ Original implementation: Min Liu and Miao Zhang.
 
 FDTCC2 revision: Miao Zhang, with assistance from Codex.
 
-FDTCC measures phase differential travel times between selected earthquake pairs. The output can be used by hypoDD, GrowClust and other compatible relocation programs. ObsPy reads binary SAC and MiniSEED 2 directly into memory.
+FDTCC measures phase differential travel times between selected earthquake pairs. The output can be used by hypoDD, GrowClust and other compatible relocation programs. The C kernel reads binary SAC and MiniSEED 2 windows directly into memory.
 
 ## Detailed changes from the original version
 
@@ -68,7 +68,13 @@ Source segments must share one sample grid and sample rate for each channel. Ide
 
 The SAC reader seeks to the first requested sample after the binary header. The MiniSEED 2 index stores a byte offset and cumulative sample count per selected record (16 bytes of array payload), plus metadata for each continuous run. The reader locates the first record by binary search and caches up to 8 MiB or 2,048 decoded records in RAM. Cache eviction can cause a record to be decoded again. No second waveform representation or index is written to disk.
 
-The kernel groups consecutive pairs into batches, retaining the padded P and S windows of active events. It loads S on Z only where a pair has no shared horizontal. Each thread holds correlation results for one pair at a time. Results are written in input order before the batch is released. `FDTCC_WINDOW_MIB` targets the arrival storage, allowing at least one complete pair. The estimate combines peak worker RSS through indexing with planned kernel allocations and the record cache allowance. Actual RSS depends on the allocator, libraries, thread count and waveform coverage. See `memory.peak_worker_rss_bytes` for the measured worker peak and `batches` for the number of batches.
+Python maps the inputs to a sorted list of channel names and continuous spans. A native MiniSEED scanner validates headers with the libmseed supplied by ObsPy 1.4.2 and passes offsets and sample counts to Python in groups of up to 256 records. The worker checks the library data layout before using it. The kernel borrows these arrays once per run. Up to 32 read-only descriptors stay open for reuse. Positional reads allow concurrent access to different windows in a file.
+
+The native reader converts uniform integer and floating-point MiniSEED records directly. Compressed records and runs that change encoding, byte order or payload offset use libmseed. Its shared decoder state requires a lock. Reads and filtering can proceed in parallel. A failed read or decode of an indexed window stops publication of the two outputs.
+
+The kernel groups consecutive pairs into batches, retaining the padded P and S windows of active events. It loads S on Z only where a pair has no shared horizontal. It evaluates independent lags together while retaining the original sample order within each sum and the original lag order for ties. Threads validate and format results into bounded buffers. The kernel writes the blocks in input order and counts accepted measurements as it goes.
+
+`FDTCC_WINDOW_MIB` targets the arrival storage, allowing at least one complete pair. The estimate combines peak worker RSS through indexing with planned kernel allocations and the record cache allowance. Actual RSS depends on the allocator, libraries, thread count and waveform coverage. See `memory.peak_worker_rss_bytes` for the measured worker peak and `batches` for the number of batches.
 
 The standard `dt.cc` format is unchanged. Unless `FDTCC_MEASUREMENTS=0`, the JSON `measurements` array follows the same order, excluding pair headers. Each entry includes the two event IDs, station, phase, components (`Z`, `E`, `N` or `EN`) and `snr1` and `snr2` in event order. Each SNR is a linear ratio of mean signal power to mean noise power. For `EN` it is the arithmetic mean of the two component ratios for that event.
 
